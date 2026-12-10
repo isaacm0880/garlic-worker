@@ -6,19 +6,33 @@ PS4 and PS5 save processing worker for [garlicsaves.com](https://garlicsaves.com
 
 Edit `/data/garlic/config.ini` and restart the worker.
 
+### Basic configuration
+
 ```ini
 serverHost=garlicsaves.com
 serverPort=80
 workerKey=YOUR_WORKER_KEY
 pollInterval=60
-connectionMode=http
-tcpPort=42069
-workDir=/data/garlic/work
-killPort=8088
-concurrentWorkers=4
-# saveWorkers=4
-httpConcurrentWorkers=1
+httpConcurrentWorkers=4
 ```
+
+### Configuration with optional settings
+
+```ini
+serverHost=garlicsaves.com
+serverPort=80
+workerKey=YOUR_WORKER_KEY
+pollInterval=60
+httpConcurrentWorkers=1
+# connectionMode=http
+# tcpPort=42069
+# workDir=/data/garlic/work
+# killPort=8088
+# concurrentWorkers=4
+# saveWorkers=4
+```
+
+Commented settings are optional and use their built-in defaults. Uncomment them to override those defaults. Leaving `saveWorkers` commented preserves server-controlled allocation (fallback: 4). If enabling both worker count settings, place `httpConcurrentWorkers` after `concurrentWorkers` to keep their values independent.
 
 | Option | Description |
 | --- | --- |
