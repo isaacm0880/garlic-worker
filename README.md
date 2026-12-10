@@ -34,19 +34,19 @@ httpConcurrentWorkers=1
 
 Commented settings are optional and use their built-in defaults. Uncomment them to override those defaults. Leaving `saveWorkers` commented preserves server-controlled allocation (fallback: 4). If enabling both worker count settings, place `httpConcurrentWorkers` after `concurrentWorkers` to keep their values independent.
 
-| Option | Description |
-| --- | --- |
-| `serverHost` | Server hostname or IP address. |
-| `serverPort` | HTTP server port. |
-| `workerKey` | Your worker authentication key. Keep it private. |
-| `pollInterval` | Polling/retry interval in seconds. |
-| `connectionMode` | `http` or `tcp`. |
-| `tcpPort` | TCP server port. |
-| `workDir` | Temporary job directory. |
-| `killPort` | Local kill switch port. |
-| `concurrentWorkers` | Total TCP workers (1–32). |
-| `saveWorkers` | General-purpose TCP workers (0–total). Remaining workers are PPR-only. Leave commented out for server-controlled allocation. |
-| `httpConcurrentWorkers` | Total HTTP workers (1–32). Place after `concurrentWorkers`, which also sets the HTTP count. |
+| Option | Default | Description |
+| --- | --- | --- |
+| `serverHost` | `garlicsaves.com` | Server hostname or IP address. |
+| `serverPort` | `80` | HTTP server port. |
+| `workerKey` | Build-time key (fallback: `changeme`) | Your worker authentication key. Keep it private. |
+| `pollInterval` | `60` | Polling/retry interval in seconds. |
+| `connectionMode` | `http` | `http` or `tcp`. |
+| `tcpPort` | `42069` | TCP server port. |
+| `workDir` | `/data/garlic/work` | Temporary job directory. |
+| `killPort` | `8088` | Local kill switch port. |
+| `concurrentWorkers` | `4` | Total TCP workers (1–32). |
+| `saveWorkers` | Server-controlled (fallback: `4`) | General-purpose TCP workers (0–total). Remaining workers are PPR-only. Leave commented out for server-controlled allocation. |
+| `httpConcurrentWorkers` | `1` | Total HTTP workers (1–32). Place after `concurrentWorkers`, which also sets the HTTP count. |
 
 ### Examples
 
