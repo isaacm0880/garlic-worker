@@ -72,7 +72,9 @@ int main(void) {
 
     /* Start worker loop (never returns) */
     if (cfg.connection_mode == 1) {
-        notify("Garlic Worker started (TCP %s:%d)", cfg.server_host, cfg.tcp_port);
+        notify("Garlic Worker started (TCP %s:%d, workers=%d, save=%s)",
+               cfg.server_host, cfg.tcp_port, cfg.concurrent_workers,
+               cfg.save_workers_explicit ? "local" : "server/default");
         log_stream_start(9089);
         worker_loop_tcp(&cfg);
     } else {

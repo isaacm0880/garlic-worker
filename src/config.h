@@ -13,6 +13,7 @@ typedef struct {
     int  concurrent_workers;
     int  http_workers;
     int  save_workers;
+    int  save_workers_explicit;
 } worker_config_t;
 
 int config_load(const char *path, worker_config_t *cfg);

@@ -45,14 +45,22 @@ static in_addr_t resolve_host(const char *host) {
 
     /* DNS resolution */
     net_init_once();
-    if (g_net_pool < 0) return INADDR_NONE;
+    pthread_mutex_lock(&g_net_init_mutex);
+    if (g_net_pool < 0) {
+        pthread_mutex_unlock(&g_net_init_mutex);
+        return INADDR_NONE;
+    }
 
     int rid = sceNetResolverCreate("res", g_net_pool, 0);
-    if (rid < 0) return INADDR_NONE;
+    if (rid < 0) {
+        pthread_mutex_unlock(&g_net_init_mutex);
+        return INADDR_NONE;
+    }
 
     struct in_addr resolved;
     int ret = sceNetResolverStartNtoa(rid, host, &resolved, 5000000, 3, 0);
     sceNetResolverDestroy(rid);
+    pthread_mutex_unlock(&g_net_init_mutex);
 
     if (ret < 0) return INADDR_NONE;
     return resolved.s_addr;
@@ -447,9 +455,11 @@ int http_upload_file_chunked(const char *host, int port,
 }
 
 void http_reset_pool(void) {
+    pthread_mutex_lock(&g_net_init_mutex);
     if (g_net_pool >= 0) {
         sceNetPoolDestroy(g_net_pool);
         g_net_pool = -1;
     }
+    pthread_mutex_unlock(&g_net_init_mutex);
     /* Will be recreated on next resolve_host() call */
 }

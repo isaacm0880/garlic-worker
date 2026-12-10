@@ -6,6 +6,7 @@
 
 #include "config.h"
 #include "log.h"
+#include "worker_limits.h"
 
 #ifndef WORKER_KEY
 #define WORKER_KEY "changeme"
@@ -24,8 +25,11 @@ static int config_create_default(const char *path, worker_config_t *cfg) {
         "serverPort=%d\n"
         "workerKey=%s\n"
         "pollInterval=%d\n"
-        "httpConcurrentWorkers=1\n",
-        cfg->server_host, cfg->server_port, cfg->worker_key, cfg->poll_interval);
+        "httpConcurrentWorkers=1\n"
+        "# TCP worker allocation (uncomment to override defaults)\n"
+        "# concurrentWorkers=4 (1-%d)\n"
+        "# saveWorkers=4 (0-concurrentWorkers; overrides server allocation)\n",
+        cfg->server_host, cfg->server_port, cfg->worker_key, cfg->poll_interval, MAX_WORKERS);
     write(fd, buf, n);
     close(fd);
 
@@ -46,6 +50,7 @@ int config_load(const char *path, worker_config_t *cfg) {
     cfg->concurrent_workers = 4;
     cfg->http_workers = 1;
     cfg->save_workers = 4;
+    cfg->save_workers_explicit = 0;
 
     int fd = open(path, O_RDONLY);
     if (fd < 0) {
@@ -103,22 +108,27 @@ int config_load(const char *path, worker_config_t *cfg) {
                 cfg->kill_port = atoi(val);
             else if (strcmp(key, "concurrentWorkers") == 0) {
                 cfg->concurrent_workers = atoi(val);
-                if (cfg->concurrent_workers < 1) cfg->concurrent_workers = 1;
-                if (cfg->concurrent_workers > 8) cfg->concurrent_workers = 8;
+                cfg->concurrent_workers = clamp_workers(cfg->concurrent_workers, 1, MAX_WORKERS);
                 cfg->http_workers = cfg->concurrent_workers;
             }
             else if (strcmp(key, "httpConcurrentWorkers") == 0) {
                 cfg->http_workers = atoi(val);
-                if (cfg->http_workers < 1) cfg->http_workers = 1;
-                if (cfg->http_workers > 8) cfg->http_workers = 8;
+                cfg->http_workers = clamp_workers(cfg->http_workers, 1, MAX_WORKERS);
+            }
+            else if (strcmp(key, "saveWorkers") == 0) {
+                cfg->save_workers = atoi(val);
+                cfg->save_workers_explicit = 1;
             }
         }
         line = nl ? nl + 1 : NULL;
     }
 
-    garlic_log("[Garlic] Config: host=%s port=%d key=%s poll=%ds\n",
+    cfg->save_workers = clamp_workers(cfg->save_workers, 0, cfg->concurrent_workers);
+
+    garlic_log("[Garlic] Config: host=%s port=%d key=%s poll=%ds TCP=%d save=%d%s HTTP=%d\n",
            cfg->server_host, cfg->server_port,
            cfg->worker_key[0] ? "(set)" : "(empty)",
-           cfg->poll_interval);
+           cfg->poll_interval, cfg->concurrent_workers, cfg->save_workers,
+           cfg->save_workers_explicit ? " (local)" : " (server-directed)", cfg->http_workers);
     return 0;
 }

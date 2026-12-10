@@ -14,6 +14,8 @@
 #include <ps5/kernel.h>
 
 #include "worker.h"
+#include "worker_limits.h"
+#include "mount_paths.h"
 #include "http.h"
 #include "json.h"
 #include "zip.h"
@@ -557,12 +559,16 @@ static int find_ps4_companion_bin(const char *image_path, char *out, size_t out_
  * (image header byte 0 == 0x01), also copy the companion sealed-key .bin
  * to <data_path>.bin. Returns 0 on success, -1 on copy failure. */
 static int stage_save_to_data(const char *src_path, const char *data_path) {
-    if (copy_file(src_path, data_path) < 0) return -1;
+    if (copy_file(src_path, data_path) < 0) {
+        unlink(data_path);
+        return -1;
+    }
 
     /* If image is PS4, also stage the companion .bin */
     int hfd = open(src_path, O_RDONLY);
     if (hfd < 0) {
         garlic_log("[Garlic] PS4 stage: cannot re-open %s (errno %d)\n", src_path, errno);
+        unlink(data_path);
         return -1;
     }
     uint8_t hdr = 0;
@@ -573,12 +579,15 @@ static int stage_save_to_data(const char *src_path, const char *data_path) {
     char src_bin[MAX_PATH_LEN], dst_bin[MAX_PATH_LEN];
     if (find_ps4_companion_bin(src_path, src_bin, sizeof(src_bin)) < 0) {
         garlic_log("[Garlic] PS4 stage: no companion .bin found in dir of %s\n", src_path);
+        unlink(data_path);
         return -1;
     }
     snprintf(dst_bin, sizeof(dst_bin), "%s.bin", data_path);
     if (copy_file(src_bin, dst_bin) < 0) {
         garlic_log("[Garlic] PS4 stage: copy %s -> %s failed (errno %d)\n",
                    src_bin, dst_bin, errno);
+        unlink(dst_bin);
+        unlink(data_path);
         return -1;
     }
     chmod(dst_bin, 0755);
@@ -753,8 +762,8 @@ static int process_decrypt(worker_config_t *cfg, const char *job_id,
 
         /* Copy to /data/ for mount */
         char data_path[MAX_PATH_LEN];
-        snprintf(data_path, sizeof(data_path), "/data/save_files/_work_%s", basename);
-        if (stage_save_to_data(save_path, data_path) < 0) {
+        if (garlic_staging_path(data_path, sizeof(data_path), save_worker_id(), 0, basename) < 0 ||
+            stage_save_to_data(save_path, data_path) < 0) {
             worker_logf(cfg, job_id, "WARNING", "Failed to stage %s", basename);
             continue;
         }
@@ -1204,7 +1213,8 @@ static int process_encrypt_single(worker_config_t *cfg, const char *job_id,
     }
 
     char img_path[MAX_PATH_LEN];
-    snprintf(img_path, sizeof(img_path), "/data/save_files/_work_%d_%s", save_worker_id(), savename);
+    if (garlic_staging_path(img_path, sizeof(img_path), save_worker_id(), 0, savename) < 0)
+        return -1;
     uint8_t original_key[0x20] = {0};
     int has_original_key = 0;
     {
@@ -1579,8 +1589,8 @@ static int process_resign(worker_config_t *cfg, const char *job_id,
                     basename, i + 1, save_count);
 
         char data_path[MAX_PATH_LEN];
-        snprintf(data_path, sizeof(data_path), "/data/save_files/_work_%s", basename);
-        if (stage_save_to_data(save_path, data_path) < 0) {
+        if (garlic_staging_path(data_path, sizeof(data_path), save_worker_id(), 0, basename) < 0 ||
+            stage_save_to_data(save_path, data_path) < 0) {
             worker_logf(cfg, job_id, "WARNING", "Failed to stage %s", basename);
             continue;
         }
@@ -1760,8 +1770,8 @@ static int process_reregion(worker_config_t *cfg, const char *job_id,
     char data_path[MAX_PATH_LEN];
     const char *sb = strrchr(sample_saves[0], '/');
     sb = sb ? sb + 1 : sample_saves[0];
-    snprintf(data_path, sizeof(data_path), "/data/save_files/_sample_%s", sb);
-    copy_file(sample_saves[0], data_path);
+    if (garlic_staging_path(data_path, sizeof(data_path), save_worker_id(), 1, sb) < 0 ||
+        copy_file(sample_saves[0], data_path) < 0) return -1;
 
     int mret = save_mount(data_path);
     if (mret == SAVE_ERR_CORRUPTED)
@@ -1808,8 +1818,8 @@ static int process_reregion(worker_config_t *cfg, const char *job_id,
         worker_logf(cfg, job_id, "INFO", "Reregioning %s (%d/%d)...",
                     basename, i + 1, save_count);
 
-        snprintf(data_path, sizeof(data_path), "/data/save_files/_work_%s", basename);
-        if (stage_save_to_data(save_path, data_path) < 0) {
+        if (garlic_staging_path(data_path, sizeof(data_path), save_worker_id(), 0, basename) < 0 ||
+            stage_save_to_data(save_path, data_path) < 0) {
             worker_logf(cfg, job_id, "WARNING", "Failed to stage %s", basename);
             continue;
         }
@@ -2132,8 +2142,7 @@ static void *worker_http_thread(void *opaque) {
 
 void worker_loop(worker_config_t *cfg) {
     int count = cfg->http_workers;
-    if (count < 1) count = 1;
-    if (count > 8) count = 8;
+    count = clamp_workers(count, 1, MAX_WORKERS);
     garlic_log("[Garlic] Starting %d HTTP worker connection(s)\n", count);
     for (int index = 1; index < count; ++index) {
         http_thread_args_t *args = calloc(1, sizeof(*args));
@@ -2143,7 +2152,7 @@ void worker_loop(worker_config_t *cfg) {
         pthread_t thread;
         pthread_attr_t attr;
         pthread_attr_init(&attr);
-        pthread_attr_setstacksize(&attr, 4 * 1024 * 1024);
+        pthread_attr_setstacksize(&attr, 1024 * 1024);
         if (pthread_create(&thread, &attr, worker_http_thread, args) == 0) {
             pthread_detach(thread);
         } else {
@@ -2207,12 +2216,12 @@ static void worker_tcp_connection(worker_config_t *cfg, int worker_index) {
             sleep(30);
             continue;
         }
-        int save_workers = 0;
-        if (json_get_int(resp, "save_workers", &save_workers) == 0) {
-            if (save_workers < 0) save_workers = 0;
-            if (save_workers > 4) save_workers = 4;
-            cfg->save_workers = save_workers;
-        }
+        int server_save_workers = 0;
+        int has_server_allocation =
+            json_get_int(resp, "save_workers", &server_save_workers) == 0;
+        cfg->save_workers = select_save_workers(cfg->concurrent_workers,
+            cfg->save_workers, cfg->save_workers_explicit,
+            server_save_workers, has_server_allocation);
         char latest_version[32] = {0};
         json_get_string(resp, "latest_version", latest_version, sizeof(latest_version));
         if (latest_version[0] && !version_at_least(WORKER_VERSION, latest_version)) {
@@ -2224,7 +2233,9 @@ static void worker_tcp_connection(worker_config_t *cfg, int worker_index) {
             continue;
         }
 
-        garlic_log("[TCP] Authenticated (save workers=%d)\n", cfg->save_workers);
+        garlic_log("[TCP] Authenticated (worker=%d, save workers=%d/%d, source=%s)\n",
+                   worker_index, cfg->save_workers, cfg->concurrent_workers,
+                   cfg->save_workers_explicit ? "local" : "server/default");
         backoff = 2;
 
         while (conn.connected) {
@@ -2336,19 +2347,24 @@ static void *worker_tcp_thread(void *opaque) {
 
 void worker_loop_tcp(worker_config_t *cfg) {
     int count = cfg->concurrent_workers;
-    if (count < 1) count = 1;
-    if (count > 8) count = 8;
+    count = clamp_workers(count, 1, MAX_WORKERS);
+    garlic_log("[TCP] Starting %d workers; save allocation=%d (%s)\n", count,
+               cfg->save_workers, cfg->save_workers_explicit ? "local" : "server/default");
     for (int index = 1; index < count; ++index) {
         tcp_thread_args_t *args = calloc(1, sizeof(*args));
         if (!args) continue;
         args->cfg = *cfg;
         args->index = index;
         pthread_t thread;
-        if (pthread_create(&thread, NULL, worker_tcp_thread, args) == 0) {
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 1024 * 1024);
+        if (pthread_create(&thread, &attr, worker_tcp_thread, args) == 0) {
             pthread_detach(thread);
         } else {
             free(args);
         }
+        pthread_attr_destroy(&attr);
     }
     worker_tcp_connection(cfg, 0);
 }

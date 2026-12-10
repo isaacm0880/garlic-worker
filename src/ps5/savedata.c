@@ -19,21 +19,47 @@
 #include "pfs_rebuild.h"
 #include "util.h"
 #include "log.h"
+#include "mount_paths.h"
 
 /* ── Globals ───────────────────────────────────────────────────── */
 PprCreateFn g_pprCreate = NULL;
 static _Thread_local int g_mounted = 0;
 static _Thread_local int g_mount_handle = -1;
 static _Thread_local char g_local_copy[MAX_PATH_LEN] = {0};
-static _Thread_local char g_mount_point[64] = "/data/garlic_mnt";
+static _Thread_local char g_mount_point[64] = GARLIC_MOUNT_PARENT "/mnt1";
 static _Thread_local int g_worker_index = 0;
+static _Thread_local int g_mount_ready = 0;
 
 #define GARLIC_MOUNT_POINT (g_mount_point)
 
+static void clear_local_copy(void) {
+    if (!g_local_copy[0]) return;
+    char companion[MAX_PATH_LEN];
+    snprintf(companion, sizeof(companion), "%s.bin", g_local_copy);
+    unlink(companion);
+    unlink(g_local_copy);
+    g_local_copy[0] = 0;
+}
+
 void save_set_mount_point(int worker_index) {
+    if (worker_index < 0 || worker_index >= MAX_WORKERS) return;
+    g_mount_ready = 0;
     g_worker_index = worker_index;
-    snprintf(g_mount_point, sizeof(g_mount_point), "/data/garlic_mnt_w%d", worker_index);
-    mkdir(g_mount_point, 0777);
+    mkdir(GARLIC_MOUNT_PARENT, 0777);
+    struct stat parent_st;
+    if (lstat(GARLIC_MOUNT_PARENT, &parent_st) < 0 ||
+        !S_ISDIR(parent_st.st_mode)) {
+        garlic_log("[Garlic] Unsafe mount parent %s\n", GARLIC_MOUNT_PARENT);
+        return;
+    }
+    garlic_mount_path(g_mount_point, sizeof(g_mount_point), worker_index);
+    if (mkdir(g_mount_point, 0777) < 0 && errno != EEXIST)
+        garlic_log("[Garlic] Cannot create mount directory %s (errno=%d)\n", g_mount_point, errno);
+    struct stat st;
+    if (lstat(g_mount_point, &st) == 0 && S_ISDIR(st.st_mode))
+        g_mount_ready = 1;
+    else
+        garlic_log("[Garlic] Unsafe mount directory %s\n", g_mount_point);
 }
 
 int save_worker_id(void) { return g_worker_index; }
@@ -56,20 +82,19 @@ void savedata_init(void) {
         garlic_log("[Garlic] Failed to dlopen libSceFsInternalForVsh.sprx\n");
     }
 
-    /* Force unmount any stale mounts from previous runs */
+    /* Release known mount names from previous runs. Never remove their contents. */
     UmountOpt u0;
-    memset(&u0, 0, sizeof(u0));
-    sceFsInitUmountSaveDataOpt(&u0);
-    sceFsUmountSaveData(&u0, GARLIC_MOUNT_POINT, 0, 0);
-    for (int worker_index = 0; worker_index < 8; worker_index++) {
+    for (int slot = 0; slot < MAX_WORKERS + 9; slot++) {
         char stale_mount[64];
-        snprintf(stale_mount, sizeof(stale_mount), "/data/garlic_mnt_w%d", worker_index);
+        garlic_stale_mount_path(stale_mount, sizeof(stale_mount), slot);
+        struct stat st;
+        if (lstat(stale_mount, &st) < 0 || !S_ISDIR(st.st_mode)) continue;
         memset(&u0, 0, sizeof(u0));
         sceFsInitUmountSaveDataOpt(&u0);
         sceFsUmountSaveData(&u0, stale_mount, 0, 0);
     }
 
-    mkdir(GARLIC_MOUNT_POINT, 0777);
+    mkdir(GARLIC_MOUNT_PARENT, 0777);
     mkdir("/data/save_files", 0777);
 }
 
@@ -90,7 +115,9 @@ int detect_is_ps4(const char *image_path) {
  * Both decrypted via /dev/pfsmgr ioctl 0xc0845302.
  */
 int save_mount(const char *save_path) {
-    if (g_mounted) save_unmount();
+    if (!g_mount_ready) return -1;
+    if (g_mounted && save_unmount() < 0) return -1;
+    clear_local_copy();
 
     kernel_set_ucred_authid(getpid(), 0x4800000000000010ULL);
 
@@ -106,17 +133,20 @@ int save_mount(const char *save_path) {
     /* If save is NOT on /data/, copy there first (mount from other paths causes EPIPE).
      * For PS4 saves we also need to copy the companion .bin (sealed key). */
     const char *mount_src = save_path;
-    g_local_copy[0] = 0;
     int is_on_data = (strncmp(save_path, "/data/", 6) == 0);
 
-    const char *basename = strrchr(save_path, '/');
-    basename = basename ? basename + 1 : save_path;
-
     if (!is_on_data) {
-        snprintf(g_local_copy, sizeof(g_local_copy), "/data/save_files/%d-%s", g_worker_index, basename);
+        snprintf(g_local_copy, sizeof(g_local_copy), "/data/save_files/garlic-XXXXXX");
+        int temp_fd = mkstemp(g_local_copy);
+        if (temp_fd < 0) {
+            g_local_copy[0] = 0;
+            return -1;
+        }
+        close(temp_fd);
         garlic_log("[Garlic] Copying %s -> %s\n", save_path, g_local_copy);
         if (copy_file(save_path, g_local_copy) < 0) {
             garlic_log("[Garlic] Copy failed (errno %d)\n", errno);
+            clear_local_copy();
             return -1;
         }
         chmod(g_local_copy, 0755);
@@ -250,19 +280,15 @@ int save_mount(const char *save_path) {
     mopt.budgetid = "system";
 
     garlic_log("[Garlic] Mounting %s -> %s\n", mount_src, GARLIC_MOUNT_POINT);
-    signal(SIGPIPE, SIG_DFL);
     ret = sceFsMountSaveData(&mopt, mount_src, GARLIC_MOUNT_POINT, pfsbuf->hash);
-    signal(SIGPIPE, SIG_IGN);
 
     /* If mount failed with decrypted key, retry with zeroed key
        (save may be from a different console) */
     if (ret < 0) {
         garlic_log("[Garlic] Mount with decrypted key failed (0x%x), retrying with zeroed key\n", ret);
         uint8_t zkey[0x20] = {0};
-        signal(SIGPIPE, SIG_DFL);
-        ret = sceFsMountSaveData(&mopt, mount_src, GARLIC_MOUNT_POINT, zkey);
-        signal(SIGPIPE, SIG_IGN);
-    }
+            ret = sceFsMountSaveData(&mopt, mount_src, GARLIC_MOUNT_POINT, zkey);
+        }
     free(pfsbuf);
 
     if (ret >= 0) {
@@ -292,7 +318,7 @@ int save_unmount(void) {
 
     g_mounted = 0;
     g_mount_handle = -1;
-    g_local_copy[0] = 0;
+    clear_local_copy();
     g_mount_real_sfo_len = 0;
     return 0;
 }
@@ -508,6 +534,7 @@ int save_create_pfs_ps4(const char *image_path, uint64_t data_size) {
  * The sealed key lives in <image>.bin; decrypt it via pfsmgr then
  * mount with sceFsMountSaveData. */
 int save_mount_new_ps4(const char *image_path) {
+    if (!g_mount_ready) return -1;
     if (g_mounted) save_unmount();
 
     kernel_set_ucred_authid(getpid(), 0x4800000000000010ULL);
@@ -549,9 +576,7 @@ int save_mount_new_ps4(const char *image_path) {
     sceFsInitMountSaveDataOpt(&mopt);
     mopt.budgetid = "system";
 
-    signal(SIGPIPE, SIG_DFL);
     int ret = sceFsMountSaveData(&mopt, image_path, GARLIC_MOUNT_POINT, decrypted);
-    signal(SIGPIPE, SIG_IGN);
 
     if (ret >= 0) {
         garlic_log("[Garlic] Mounted new PS4 PFS (handle=%d)\n", ret);
@@ -566,6 +591,7 @@ int save_mount_new_ps4(const char *image_path) {
 
 /* ── Mount freshly created PFS with its recovered image key ────── */
 int save_mount_new(const char *image_path, const uint8_t *key) {
+    if (!g_mount_ready) return -1;
     if (g_mounted && save_unmount() < 0) return -1;
 
     kernel_set_ucred_authid(getpid(), 0x4800000000000010ULL);
@@ -613,9 +639,7 @@ int save_mount_new(const char *image_path, const uint8_t *key) {
     sceFsInitMountSaveDataOpt(&mopt);
     mopt.budgetid = "system";
 
-    signal(SIGPIPE, SIG_DFL);
     int ret = sceFsMountSaveData(&mopt, image_path, GARLIC_MOUNT_POINT, ckey);
-    signal(SIGPIPE, SIG_IGN);
 
     if (ret >= 0) {
         garlic_log("[Garlic] Mounted new PFS (handle=%d)\n", ret);
@@ -633,35 +657,22 @@ const char *save_get_mount_point(void) { return GARLIC_MOUNT_POINT; }
 
 /* ── Periodic cleanup ──────────────────────────────────────────── */
 void save_periodic_cleanup(void) {
+    if (!g_mount_ready) return;
     /* Force unmount in case kernel state is stale */
     if (g_mounted) save_unmount();
 
     UmountOpt u0;
     memset(&u0, 0, sizeof(u0));
     sceFsInitUmountSaveDataOpt(&u0);
-    sceFsUmountSaveData(&u0, GARLIC_MOUNT_POINT, 0, 0);
-    g_mounted = 0;
-    g_mount_handle = -1;
-
-    /* Clean up only this worker's temporary files. */
-    char copy_prefix[16], work_prefix[24];
-    snprintf(copy_prefix, sizeof(copy_prefix), "%d-", g_worker_index);
-    snprintf(work_prefix, sizeof(work_prefix), "_work_%d_", g_worker_index);
-    DIR *d = opendir("/data/save_files");
-    if (d) {
-        struct dirent *ent;
-        while ((ent = readdir(d))) {
-            if (ent->d_name[0] == '.') continue;
-            if (strncmp(ent->d_name, copy_prefix, strlen(copy_prefix)) != 0 &&
-                strncmp(ent->d_name, work_prefix, strlen(work_prefix)) != 0) continue;
-            char fp[MAX_PATH_LEN];
-            snprintf(fp, sizeof(fp), "/data/save_files/%s", ent->d_name);
-            unlink(fp);
-        }
-        closedir(d);
+    int forced = sceFsUmountSaveData(&u0, GARLIC_MOUNT_POINT, 0, 0);
+    if (forced >= 0 && g_mounted) {
+        g_mounted = 0;
+        g_mount_handle = -1;
     }
-
-    garlic_log("[Garlic] Periodic cleanup done\n");
+    if (!g_mounted) clear_local_copy();
+    /* Staged files are removed by their owning job. A directory scan could
+     * delete user files with matching names, or another worker's live save. */
+    garlic_log("[Garlic] Periodic mount cleanup done\n");
 }
 
 /* ── PS5PARAM blob I/O ─────────────────────────────────────────────

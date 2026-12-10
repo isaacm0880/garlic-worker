@@ -41,4 +41,7 @@ garlic-worker-ps4.elf: $(PS4_SRCS) $(SHARED_SRCS)
 clean:
 	rm -f garlic-worker-ps5.elf garlic-worker-ps4.elf
 
-.PHONY: all ps5 ps4 clean
+test:
+	sh tests/run_config_mount_test.sh
+
+.PHONY: all ps5 ps4 clean test

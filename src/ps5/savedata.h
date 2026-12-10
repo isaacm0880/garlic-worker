@@ -77,7 +77,7 @@ int save_is_mounted(void);
 /* Get mount point path */
 const char *save_get_mount_point(void);
 
-/* Periodic cleanup: force unmount, delete temp files in /data/save_files/ */
+/* Periodic cleanup: force unmount this worker's mount only. */
 void save_periodic_cleanup(void);
 
 /* Read SAVEDATA_BLOCKS from a param.sfo file. Returns 0 if not found. */
