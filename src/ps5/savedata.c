@@ -19,6 +19,7 @@
 #include "pfs_rebuild.h"
 #include "util.h"
 #include "log.h"
+#include "mount_paths.h"
 
 /* ── Globals ───────────────────────────────────────────────────── */
 PprCreateFn g_pprCreate = NULL;
@@ -27,13 +28,42 @@ static _Thread_local int g_mount_handle = -1;
 static _Thread_local char g_local_copy[MAX_PATH_LEN] = {0};
 static _Thread_local char g_mount_point[64] = "/data/garlic_mnt";
 static _Thread_local int g_worker_index = 0;
+static _Thread_local int g_mount_ready = 0;
 
 #define GARLIC_MOUNT_POINT (g_mount_point)
 
+/* Mount destinations are per-worker; reject unsafe or unavailable directories. */
 void save_set_mount_point(int worker_index) {
+    if (g_mounted) {
+        garlic_log("[Garlic] Refusing to change an active native mount point\n");
+        return;
+    }
+    g_mount_ready = 0;
+    char new_path[sizeof(g_mount_point)];
+    if (garlic_mount_path(new_path, sizeof(new_path), worker_index) < 0) {
+        garlic_log("[Garlic] Invalid native mount worker slot %d\n", worker_index);
+        return;
+    }
+    if (mkdir(GARLIC_MOUNT_PARENT, 0777) < 0 && errno != EEXIST) {
+        garlic_log("[Garlic] Cannot create native mount parent (errno=%d)\n", errno);
+        return;
+    }
+    struct stat st;
+    if (lstat(GARLIC_MOUNT_PARENT, &st) < 0 || !S_ISDIR(st.st_mode)) {
+        garlic_log("[Garlic] Unsafe native mount parent %s\n", GARLIC_MOUNT_PARENT);
+        return;
+    }
+    if (mkdir(new_path, 0777) < 0 && errno != EEXIST) {
+        garlic_log("[Garlic] Cannot create native mount destination %s (errno=%d)\n", new_path, errno);
+        return;
+    }
+    if (lstat(new_path, &st) < 0 || !S_ISDIR(st.st_mode)) {
+        garlic_log("[Garlic] Unsafe native mount destination %s\n", new_path);
+        return;
+    }
     g_worker_index = worker_index;
-    snprintf(g_mount_point, sizeof(g_mount_point), "/data/garlic_mnt_w%d", worker_index);
-    mkdir(g_mount_point, 0777);
+    snprintf(g_mount_point, sizeof(g_mount_point), "%s", new_path);
+    g_mount_ready = 1;
 }
 
 int save_worker_id(void) { return g_worker_index; }
@@ -69,7 +99,18 @@ void savedata_init(void) {
         sceFsUmountSaveData(&u0, stale_mount, 0, 0);
     }
 
-    mkdir(GARLIC_MOUNT_POINT, 0777);
+    /* Also recover new dedicated destinations after previous worker crashes. */
+    for (int worker_index = 0; worker_index < GARLIC_MOUNT_SLOTS; worker_index++) {
+        char stale_mount[64];
+        struct stat st;
+        if (garlic_mount_path(stale_mount, sizeof(stale_mount), worker_index) < 0)
+            continue;
+        if (lstat(stale_mount, &st) < 0 || !S_ISDIR(st.st_mode))
+            continue;
+        memset(&u0, 0, sizeof(u0));
+        sceFsInitUmountSaveDataOpt(&u0);
+        sceFsUmountSaveData(&u0, stale_mount, 0, 0);
+    }
     mkdir("/data/save_files", 0777);
 }
 
@@ -90,6 +131,7 @@ int detect_is_ps4(const char *image_path) {
  * Both decrypted via /dev/pfsmgr ioctl 0xc0845302.
  */
 int save_mount(const char *save_path) {
+    if (!g_mount_ready) return -1;
     if (g_mounted) save_unmount();
 
     kernel_set_ucred_authid(getpid(), 0x4800000000000010ULL);
@@ -508,6 +550,7 @@ int save_create_pfs_ps4(const char *image_path, uint64_t data_size) {
  * The sealed key lives in <image>.bin; decrypt it via pfsmgr then
  * mount with sceFsMountSaveData. */
 int save_mount_new_ps4(const char *image_path) {
+    if (!g_mount_ready) return -1;
     if (g_mounted) save_unmount();
 
     kernel_set_ucred_authid(getpid(), 0x4800000000000010ULL);
@@ -566,6 +609,7 @@ int save_mount_new_ps4(const char *image_path) {
 
 /* ── Mount freshly created PFS with its recovered image key ────── */
 int save_mount_new(const char *image_path, const uint8_t *key) {
+    if (!g_mount_ready) return -1;
     if (g_mounted && save_unmount() < 0) return -1;
 
     kernel_set_ucred_authid(getpid(), 0x4800000000000010ULL);
@@ -633,6 +677,7 @@ const char *save_get_mount_point(void) { return GARLIC_MOUNT_POINT; }
 
 /* ── Periodic cleanup ──────────────────────────────────────────── */
 void save_periodic_cleanup(void) {
+    if (!g_mount_ready) return;
     /* Force unmount in case kernel state is stale */
     if (g_mounted) save_unmount();
 
