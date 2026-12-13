@@ -5,6 +5,7 @@
 
 #define HTTP_BODY_MAX  65536
 #define CHUNK_SIZE     (5 * 1024 * 1024)  /* 5MB chunks for upload */
+#define HTTP_UPLOAD_SERVER_ERROR (-2) /* init returned 5xx; callers should cool down */
 
 typedef struct {
     int  status;
@@ -30,7 +31,7 @@ int http_post_binary(const char *host, int port, const char *path,
 int http_download_to_file(const char *host, int port, const char *path,
                           const char *worker_key, const char *dest_path);
 
-/* Chunked file upload: init -> chunks -> complete. Returns 0 on success. */
+/* Chunked upload: 0 success, HTTP_UPLOAD_SERVER_ERROR on HTTP 5xx, -1 otherwise. */
 int http_upload_file_chunked(const char *host, int port,
                              const char *base_path, const char *src_path,
                              const char *worker_key);

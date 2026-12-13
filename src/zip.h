@@ -11,6 +11,11 @@ void zip_init_crc(void);
  * Returns number of files extracted, or -1 on error. */
 int zip_extract_file(const char *zip_path, const char *dest_dir);
 
+/* Extract one save directly into dest_dir, stripping its common root folder.
+ * Returns -2 if the root conflicts with an explicit save name. */
+int zip_extract_single_save(const char *zip_path, const char *dest_dir,
+                            char *save_name, size_t save_name_size);
+
 /* Create a ZIP_STORED archive from a directory.
  * Returns 0 on success, -1 on error. */
 int zip_create_from_dir(const char *src_dir, const char *zip_path);

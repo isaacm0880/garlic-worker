@@ -3,6 +3,8 @@
 #include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <errno.h>
+#include <limits.h>
 
 #include "config.h"
 #include "log.h"
@@ -11,6 +13,29 @@
 #ifndef WORKER_KEY
 #define WORKER_KEY "changeme"
 #endif
+
+static int parse_limit(const char *key, const char *value, int minimum,
+                       int maximum, int fallback, int *accepted) {
+    if (accepted) *accepted = 0;
+    char *end = NULL;
+    errno = 0;
+    long parsed = strtol(value, &end, 10);
+    while (end && (*end == ' ' || *end == '\t')) end++;
+    if (errno == ERANGE || end == value || (end && *end) ||
+        parsed < INT_MIN || parsed > INT_MAX) {
+        garlic_log("[Garlic] Invalid %s value; keeping %d\n", key, fallback);
+        return fallback;
+    }
+    if (parsed < minimum || parsed > maximum) {
+        int clamped = parsed < minimum ? minimum : maximum;
+        garlic_log("[Garlic] %s out of range (%d-%d); using %d\n",
+                   key, minimum, maximum, clamped);
+        if (accepted) *accepted = 1;
+        return clamped;
+    }
+    if (accepted) *accepted = 1;
+    return (int)parsed;
+}
 
 static int config_create_default(const char *path, worker_config_t *cfg) {
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -25,11 +50,8 @@ static int config_create_default(const char *path, worker_config_t *cfg) {
         "serverPort=%d\n"
         "workerKey=%s\n"
         "pollInterval=%d\n"
-        "httpConcurrentWorkers=1\n"
-        "# TCP worker allocation (uncomment to override defaults)\n"
-        "# concurrentWorkers=4 (1-%d)\n"
-        "# saveWorkers=4 (0-concurrentWorkers; overrides server allocation)\n",
-        cfg->server_host, cfg->server_port, cfg->worker_key, cfg->poll_interval, MAX_WORKERS);
+        "# Advanced worker limits are optional; see README.md\n",
+        cfg->server_host, cfg->server_port, cfg->worker_key, cfg->poll_interval);
     write(fd, buf, n);
     close(fd);
 
@@ -47,9 +69,12 @@ int config_load(const char *path, worker_config_t *cfg) {
     cfg->tcp_port = 42069;
     snprintf(cfg->work_dir, sizeof(cfg->work_dir), "/data/garlic/work");
     cfg->kill_port = 8088;
-    cfg->concurrent_workers = 4;
-    cfg->http_workers = 1;
-    cfg->save_workers = 4;
+    cfg->concurrent_workers = 16;
+    cfg->http_workers = 16;
+    cfg->encrypt_workers = 16;
+    cfg->encrypt_admission_workers = 2;
+    cfg->native_encrypt_workers = 2;
+    cfg->save_workers = 16;
     cfg->save_workers_explicit = 0;
 
     int fd = open(path, O_RDONLY);
@@ -107,22 +132,40 @@ int config_load(const char *path, worker_config_t *cfg) {
             else if (strcmp(key, "killPort") == 0)
                 cfg->kill_port = atoi(val);
             else if (strcmp(key, "concurrentWorkers") == 0) {
-                cfg->concurrent_workers = atoi(val);
-                cfg->concurrent_workers = clamp_workers(cfg->concurrent_workers, 1, MAX_WORKERS);
-                cfg->http_workers = cfg->concurrent_workers;
+                int accepted = 0;
+                cfg->concurrent_workers = parse_limit(key, val, 1, MAX_WORKERS,
+                                                       cfg->concurrent_workers, &accepted);
+                if (accepted) cfg->http_workers = cfg->concurrent_workers;
             }
             else if (strcmp(key, "httpConcurrentWorkers") == 0) {
-                cfg->http_workers = atoi(val);
-                cfg->http_workers = clamp_workers(cfg->http_workers, 1, MAX_WORKERS);
+                cfg->http_workers = parse_limit(key, val, 1, MAX_WORKERS,
+                                                 cfg->http_workers, NULL);
             }
+            else if (strcmp(key, "encryptConcurrentWorkers") == 0)
+                cfg->encrypt_workers = parse_limit(key, val, 1, MAX_WORKERS,
+                                                    cfg->encrypt_workers, NULL);
+            else if (strcmp(key, "encryptAdmissionWorkers") == 0)
+                cfg->encrypt_admission_workers = parse_limit(key, val, 1, 4,
+                                                              cfg->encrypt_admission_workers, NULL);
+            else if (strcmp(key, "nativeEncryptConcurrentWorkers") == 0)
+                cfg->native_encrypt_workers = parse_limit(key, val, 1, 4,
+                                                           cfg->native_encrypt_workers, NULL);
             else if (strcmp(key, "saveWorkers") == 0) {
-                cfg->save_workers = atoi(val);
-                cfg->save_workers_explicit = 1;
+                int accepted = 0;
+                int requested = parse_limit(key, val, 0, MAX_WORKERS,
+                                            cfg->save_workers, &accepted);
+                if (accepted) {
+                    cfg->save_workers = requested;
+                    cfg->save_workers_explicit = 1;
+                }
             }
         }
         line = nl ? nl + 1 : NULL;
     }
 
+    if (cfg->save_workers_explicit && cfg->save_workers > cfg->concurrent_workers)
+        garlic_log("[Garlic] saveWorkers exceeds concurrentWorkers; using %d\n",
+                   cfg->concurrent_workers);
     cfg->save_workers = clamp_workers(cfg->save_workers, 0, cfg->concurrent_workers);
 
     garlic_log("[Garlic] Config: host=%s port=%d key=%s poll=%ds TCP=%d save=%d%s HTTP=%d\n",
@@ -130,5 +173,8 @@ int config_load(const char *path, worker_config_t *cfg) {
            cfg->worker_key[0] ? "(set)" : "(empty)",
            cfg->poll_interval, cfg->concurrent_workers, cfg->save_workers,
            cfg->save_workers_explicit ? " (local)" : " (server-directed)", cfg->http_workers);
+    garlic_log("[Garlic] Encryption concurrency limit=%d\n", cfg->encrypt_workers);
+    garlic_log("[Garlic] Encryption admission limit=%d\n", cfg->encrypt_admission_workers);
+    garlic_log("[Garlic] Native encryption concurrency limit=%d\n", cfg->native_encrypt_workers);
     return 0;
 }

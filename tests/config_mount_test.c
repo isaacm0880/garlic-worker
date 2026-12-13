@@ -32,18 +32,23 @@ int main(void) {
     unlink(generated);
     worker_config_t created;
     assert(config_load(generated, &created) == 0);
-    assert(created.http_workers == 1 && !created.save_workers_explicit);
+    assert(created.concurrent_workers == 16 && created.save_workers == 16 &&
+           created.http_workers == 16 && created.encrypt_workers == 16 &&
+           created.encrypt_admission_workers == 2 &&
+           created.native_encrypt_workers == 2 && !created.save_workers_explicit);
     generated_fd = open(generated, O_RDONLY);
     assert(generated_fd >= 0);
     char generated_text[1024] = {0};
     assert(read(generated_fd, generated_text, sizeof(generated_text) - 1) > 0);
     close(generated_fd);
     unlink(generated);
-    assert(strstr(generated_text, "# saveWorkers=4") != NULL);
+    assert(strstr(generated_text, "Advanced worker limits are optional") != NULL);
+    assert(strstr(generated_text, "httpConcurrentWorkers=") == NULL);
 
     worker_config_t cfg = load_text("serverHost=example.com\n");
-    assert(cfg.concurrent_workers == 4 && cfg.http_workers == 1);
-    assert(cfg.save_workers == 4 && !cfg.save_workers_explicit);
+    assert(cfg.concurrent_workers == 16 && cfg.http_workers == 16 && cfg.encrypt_workers == 16);
+    assert(cfg.save_workers == 16 && cfg.encrypt_admission_workers == 2 &&
+           cfg.native_encrypt_workers == 2 && !cfg.save_workers_explicit);
     assert(select_save_workers(4, cfg.save_workers, 0, 2, 1) == 2);
     assert(select_save_workers(4, cfg.save_workers, 0, 0, 0) == 4);
 
@@ -57,6 +62,40 @@ int main(void) {
     assert(select_save_workers(12, 0, 1, 8, 1) == 0);
     assert(select_save_workers(12, 4, 0, 99, 1) == 12);
     assert(select_save_workers(12, 4, 0, -2, 1) == 0);
+
+    cfg = load_text("httpConcurrentWorkers=32\nencryptConcurrentWorkers=2\n");
+    assert(cfg.http_workers == 32 && cfg.encrypt_workers == 2);
+    cfg = load_text("encryptConcurrentWorkers=99\n");
+    assert(cfg.encrypt_workers == 32);
+    assert(cfg.encrypt_admission_workers == 2);
+    cfg = load_text("encryptAdmissionWorkers=99\n");
+    assert(cfg.encrypt_admission_workers == 4);
+    cfg = load_text("encryptAdmissionWorkers=0\n");
+    assert(cfg.encrypt_admission_workers == 1);
+    cfg = load_text("encryptConcurrentWorkers=0\n");
+    assert(cfg.encrypt_workers == 1);
+    cfg = load_text("nativeEncryptConcurrentWorkers=8\nencryptConcurrentWorkers=16\n");
+    assert(cfg.native_encrypt_workers == 4 && cfg.encrypt_workers == 16);
+    cfg = load_text("nativeEncryptConcurrentWorkers=99\n");
+    assert(cfg.native_encrypt_workers == 4);
+    cfg = load_text("nativeEncryptConcurrentWorkers=0\n");
+    assert(cfg.native_encrypt_workers == 1);
+    cfg = load_text("concurrentWorkers=32\nsaveWorkers=24\nhttpConcurrentWorkers=8\n"
+                    "encryptConcurrentWorkers=32\nencryptAdmissionWorkers=4\n"
+                    "nativeEncryptConcurrentWorkers=3\n");
+    assert(cfg.concurrent_workers == 32 && cfg.save_workers == 24 &&
+           cfg.http_workers == 8 && cfg.encrypt_workers == 32 &&
+           cfg.encrypt_admission_workers == 4 && cfg.native_encrypt_workers == 3);
+    cfg = load_text("concurrentWorkers=garbage\nsaveWorkers=garbage\n"
+                    "httpConcurrentWorkers=garbage\nencryptConcurrentWorkers=garbage\n"
+                    "encryptAdmissionWorkers=garbage\nnativeEncryptConcurrentWorkers=garbage\n");
+    assert(cfg.concurrent_workers == 16 && cfg.save_workers == 16 &&
+           !cfg.save_workers_explicit && cfg.http_workers == 16 &&
+           cfg.encrypt_workers == 16 && cfg.encrypt_admission_workers == 2 &&
+           cfg.native_encrypt_workers == 2);
+    cfg = load_text("encryptAdmissionWorkers=999999999999999999999\n"
+                    "nativeEncryptConcurrentWorkers=-999999999999999999999\n");
+    assert(cfg.encrypt_admission_workers == 2 && cfg.native_encrypt_workers == 2);
 
     cfg = load_text("concurrentWorkers=2\n");
     assert(cfg.http_workers == 2 && cfg.save_workers == 2);

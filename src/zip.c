@@ -118,8 +118,68 @@ static int read_exact(int fd, void *buf, size_t len) {
     return 0;
 }
 
+/* Read stored local headers to identify one enclosing save directory. The
+ * directory name is stripped while extracting, so no filesystem rename is
+ * needed after extraction. Root-level PS5 sidecars remain at the root. */
+static int zip_root_sidecar(const char *name) {
+    return !strcmp(name, "chives.json") || !strcmp(name, "PS5PARAM") ||
+           !strcmp(name, "PS5PARAM_SIZE") || !strcmp(name, "PS5KEY") ||
+           !strcmp(name, "PS5IMAGE");
+}
+
+static int zip_single_root(const char *zip_path, char *root, size_t root_size) {
+    int fd = open(zip_path, O_RDONLY);
+    if (fd < 0) return -1;
+    root[0] = 0;
+    int mixed = 0, files = 0, error = 0;
+    for (;;) {
+        uint8_t hdr[30];
+        ssize_t n = read(fd, hdr, sizeof(hdr));
+        if (n == 0) break;
+        if (n < (ssize_t)sizeof(hdr)) {
+            if (n >= 4 && hdr[0] == 0x50 && hdr[1] == 0x4b &&
+                hdr[2] == 0x03 && hdr[3] == 0x04) error = 1;
+            break;
+        }
+        if (hdr[0] != 0x50 || hdr[1] != 0x4b || hdr[2] != 0x03 || hdr[3] != 0x04) break;
+        uint16_t name_len, extra_len;
+        uint32_t comp_size;
+        memcpy(&name_len, hdr + 26, 2);
+        memcpy(&extra_len, hdr + 28, 2);
+        memcpy(&comp_size, hdr + 18, 4);
+        if (!name_len || name_len >= MAX_PATH_LEN) { error = 1; break; }
+        char name[MAX_PATH_LEN];
+        if (read_exact(fd, name, name_len) < 0) { error = 1; break; }
+        name[name_len] = 0;
+        if (memchr(name, 0, name_len)) { error = 1; break; }
+        if (lseek(fd, (off_t)extra_len + comp_size, SEEK_CUR) < 0) { error = 1; break; }
+        if (name[name_len - 1] == '/') continue;
+        files++;
+        char *slash = strchr(name, '/');
+        if (!slash) {
+            if (!zip_root_sidecar(name)) mixed = 1;
+            continue;
+        }
+        size_t len = (size_t)(slash - name);
+        if (len == 0 || (len == 7 && !memcmp(name, "sce_sys", 7))) {
+            mixed = 1; continue;
+        }
+        if (!root[0]) {
+            if (len >= root_size) { error = 1; break; }
+            memcpy(root, name, len);
+            root[len] = 0;
+        } else if (strlen(root) != len || memcmp(root, name, len)) {
+            mixed = 1;
+        }
+    }
+    close(fd);
+    if (error || !files) return -1;
+    return root[0] && !mixed ? 1 : 0;
+}
+
 /* ── ZIP extract (from file, streaming) ────────────────────────── */
-int zip_extract_file(const char *zip_path, const char *dest_dir) {
+static int zip_extract_file_impl(const char *zip_path, const char *dest_dir,
+                                 const char *strip_root) {
     int zfd = open(zip_path, O_RDONLY);
     if (zfd < 0) {
         garlic_log("[Garlic] zip_extract: cannot open %s\n", zip_path);
@@ -127,7 +187,12 @@ int zip_extract_file(const char *zip_path, const char *dest_dir) {
     }
 
     struct stat zst;
-    fstat(zfd, &zst);
+    if (fstat(zfd, &zst) < 0) {
+        int stat_errno = errno;
+        close(zfd);
+        garlic_log("[Garlic] zip_extract: cannot stat input (errno=%d)\n", stat_errno);
+        return -1;
+    }
     size_t file_size = zst.st_size;
     garlic_log("[Garlic] zip_extract: %s (%zu bytes)\n", zip_path, file_size);
 
@@ -165,6 +230,16 @@ int zip_extract_file(const char *zip_path, const char *dest_dir) {
             }
         }
         time_t mtime = ut_mtime > 0 ? ut_mtime : dos_to_unix_time(dos_time, dos_date);
+        if (strip_root) {
+            size_t prefix_len = strlen(strip_root);
+            if (!strncmp(name, strip_root, prefix_len) && name[prefix_len] == '/') {
+                memmove(name, name + prefix_len + 1, strlen(name + prefix_len + 1) + 1);
+                if (!name[0]) {
+                    if (comp_size) lseek(zfd, comp_size, SEEK_CUR);
+                    continue;
+                }
+            }
+        }
 
         if (compression != 0) {
             garlic_log("[Garlic] Skipping compressed entry: %s\n", name);
@@ -192,35 +267,79 @@ int zip_extract_file(const char *zip_path, const char *dest_dir) {
             }
 
             int fd = open(filepath, O_CREAT | O_WRONLY | O_TRUNC, 0644);
-            if (fd >= 0) {
-                uint8_t buf[65536];
-                size_t remaining = uncomp_size;
-                while (remaining > 0) {
-                    size_t chunk = remaining > sizeof(buf) ? sizeof(buf) : remaining;
-                    ssize_t r = read(zfd, buf, chunk);
-                    if (r <= 0) break;
-                    write(fd, buf, r);
-                    remaining -= r;
-                }
-                if (mtime > 0) {
-                    struct timeval tv[2];
-                    tv[0].tv_sec = mtime;
-                    tv[0].tv_usec = 0;
-                    tv[1].tv_sec = mtime;
-                    tv[1].tv_usec = 0;
-                    (void)futimes(fd, tv);
-                }
-                close(fd);
-                count++;
-            } else {
-                lseek(zfd, comp_size, SEEK_CUR);
+            if (fd < 0) {
+                int open_errno = errno;
+                garlic_log("[Garlic] zip_extract: output open failed (errno=%d)\n", open_errno);
+                close(zfd);
+                return -1;
             }
+            uint8_t buf[65536];
+            size_t remaining = uncomp_size;
+            int failed = 0;
+            int io_errno = 0;
+            while (remaining > 0 && !failed) {
+                size_t chunk = remaining > sizeof(buf) ? sizeof(buf) : remaining;
+                ssize_t r = read(zfd, buf, chunk);
+                if (r <= 0) {
+                    io_errno = r < 0 ? errno : 0;
+                    failed = 1;
+                    break;
+                }
+                ssize_t written = 0;
+                while (written < r) {
+                    ssize_t w = write(fd, buf + written, (size_t)(r - written));
+                    if (w <= 0) {
+                        io_errno = w < 0 ? errno : 0;
+                        failed = 1;
+                        break;
+                    }
+                    written += w;
+                }
+                remaining -= (size_t)r;
+            }
+            if (!failed && mtime > 0) {
+                struct timeval tv[2];
+                tv[0].tv_sec = mtime;
+                tv[0].tv_usec = 0;
+                tv[1].tv_sec = mtime;
+                tv[1].tv_usec = 0;
+                (void)futimes(fd, tv);
+            }
+            if (close(fd) < 0) { failed = 1; io_errno = errno; }
+            if (failed) {
+                unlink(filepath);
+                close(zfd);
+                garlic_log("[Garlic] zip_extract: output I/O failed (errno=%d)\n", io_errno);
+                return -1;
+            }
+            count++;
         }
     }
 
     close(zfd);
     garlic_log("[Garlic] Extracted %d files from %s\n", count, zip_path);
     return count;
+}
+
+int zip_extract_file(const char *zip_path, const char *dest_dir) {
+    return zip_extract_file_impl(zip_path, dest_dir, NULL);
+}
+
+int zip_extract_single_save(const char *zip_path, const char *dest_dir,
+                            char *save_name, size_t save_name_size) {
+    char root[MAX_PATH_LEN];
+    int found = zip_single_root(zip_path, root, sizeof(root));
+    if (found < 0) return -1;
+    if (found && save_name && save_name[0]) {
+        const char *plain = strncmp(root, "sdimg_", 6) == 0 ? root + 6 : root;
+        if (strcmp(save_name, root) && strcmp(save_name, plain)) {
+            garlic_log("[Garlic] ZIP save directory does not match requested name\n");
+            return -2;
+        }
+    }
+    if (found && save_name && save_name_size && !save_name[0])
+        snprintf(save_name, save_name_size, "%s", root);
+    return zip_extract_file_impl(zip_path, dest_dir, found ? root : NULL);
 }
 
 /* ── ZIP create helpers ────────────────────────────────────────── */

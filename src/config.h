@@ -12,6 +12,9 @@ typedef struct {
     int  kill_port;
     int  concurrent_workers;
     int  http_workers;
+    int  encrypt_workers; /* concurrent encrypt/createsave jobs, default 16 */
+    int  encrypt_admission_workers; /* expensive encryption pipelines, default 2 */
+    int  native_encrypt_workers; /* concurrent PS5 native encryption sections, default 2 */
     int  save_workers;
     int  save_workers_explicit;
 } worker_config_t;

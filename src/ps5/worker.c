@@ -10,12 +10,19 @@
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
+#include <sys/statvfs.h>
 #include <pthread.h>
+#include <time.h>
 #include <ps5/kernel.h>
 
 #include "worker.h"
 #include "worker_limits.h"
 #include "mount_paths.h"
+#include "flatten.h"
+#include "upload_backoff.h"
+#include "encryption_gate.h"
+#include "fd_usage.h"
 #include "http.h"
 #include "json.h"
 #include "zip.h"
@@ -185,6 +192,173 @@ static _Thread_local tcp_conn_t *g_tcp = NULL;
 
 static _Thread_local char g_last_error[2048];
 static pthread_mutex_t g_ppr_mutex = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local int g_upload_server_error;
+static _Thread_local int g_current_ppr_job;
+static _Thread_local char g_encrypt_image[MAX_PATH_LEN];
+static garlic_gate_t g_encrypt_gate = GARLIC_GATE_INITIALIZER;
+static garlic_gate_t g_native_encrypt_gate = GARLIC_GATE_INITIALIZER;
+static _Thread_local int g_encrypt_held;
+static _Thread_local int g_native_encrypt_held;
+
+typedef struct { int worker_id; const char *job_id; const char *name; } gate_context_t;
+
+static int gate_wait_progress(void *opaque, int active, int waiting) {
+    gate_context_t *ctx = opaque;
+    garlic_log("[Garlic] %s wait worker=%d job=%s active=%d waiting=%d\n",
+               ctx->name, ctx->worker_id, ctx->job_id, active, waiting);
+    /* Existing TCP log frame, sent only while no binary transfer is active. */
+    if (g_transport_mode == 1 && g_tcp) {
+        char frame[256];
+        snprintf(frame, sizeof(frame),
+                 "{\"type\":\"log\",\"job_id\":\"%s\",\"level\":\"INFO\",\"msg\":\"Waiting for %s capacity\"}",
+                 ctx->job_id, ctx->name);
+        if (tcp_send_msg(g_tcp, frame) < 0) return -1;
+    }
+    return 0;
+}
+
+static int native_wait_progress(void *opaque, int active, int waiting) {
+    (void)gate_wait_progress(opaque, active, waiting);
+    return save_native_halted() ? -1 : 0;
+}
+
+static void log_encrypt_resources(int worker_id, const char *job_id, const char *stage) {
+    struct rusage usage;
+    struct statvfs space;
+    int usage_ok = getrusage(RUSAGE_SELF, &usage) == 0;
+    int space_ok = statvfs("/data", &space) == 0;
+    unsigned long long free_bytes = space_ok
+        ? (unsigned long long)space.f_bavail * space.f_frsize : 0;
+    garlic_log("[Garlic] Encryption resources worker=%d job=%s stage=%s maxrss=%ld data_free=%llu open_fds_0_255=%d fd_limit=%ld available=%d/%d\n",
+               worker_id, job_id, stage, usage_ok ? usage.ru_maxrss : -1L,
+               free_bytes, garlic_open_fd_count(), sysconf(_SC_OPEN_MAX), usage_ok, space_ok);
+}
+
+static int encrypt_gate_enter(int limit, int worker_id, const char *job_id) {
+    int active, waiting;
+    gate_context_t ctx = {worker_id, job_id, "encryption admission"};
+    if (garlic_gate_enter(&g_encrypt_gate, limit, gate_wait_progress, &ctx,
+                          &active, &waiting) < 0) return -1;
+    g_encrypt_held = 1;
+    garlic_log("[Garlic] Encryption admitted worker=%d job=%s active=%d waiting=%d limit=%d\n",
+               worker_id, job_id, active, waiting, limit);
+    log_encrypt_resources(worker_id, job_id, "entered");
+    return 0;
+}
+
+static void encrypt_gate_leave(int worker_id, const char *job_id) {
+    if (!g_encrypt_held) return;
+    int active, waiting;
+    garlic_gate_leave(&g_encrypt_gate, &active, &waiting);
+    g_encrypt_held = 0;
+    garlic_log("[Garlic] Encryption released worker=%d job=%s active=%d waiting=%d\n",
+               worker_id, job_id, active, waiting);
+    log_encrypt_resources(worker_id, job_id, "left");
+}
+
+static void native_encrypt_leave(int worker_id, const char *job_id);
+static int native_encrypt_enter(int limit, int worker_id, const char *job_id) {
+    if (save_native_halted()) return -1;
+    int active, waiting;
+    gate_context_t ctx = {worker_id, job_id, "native encryption"};
+    /* Native admission waits may occur after input transfer. A failed progress
+     * send does not abandon a staged job or a mounted image. */
+    if (garlic_gate_enter(&g_native_encrypt_gate, limit, native_wait_progress, &ctx,
+                          &active, &waiting) < 0) return -1;
+    g_native_encrypt_held = 1;
+    if (save_native_halted()) {
+        native_encrypt_leave(worker_id, job_id);
+        return -1;
+    }
+    garlic_log("[Garlic] Native encryption entered worker=%d job=%s active=%d waiting=%d limit=%d\n",
+               worker_id, job_id, active, waiting, limit);
+    log_encrypt_resources(worker_id, job_id, "native_entered");
+    return 0;
+}
+
+static void native_encrypt_leave(int worker_id, const char *job_id) {
+    if (!g_native_encrypt_held) return;
+    int active, waiting;
+    garlic_gate_leave(&g_native_encrypt_gate, &active, &waiting);
+    g_native_encrypt_held = 0;
+    garlic_log("[Garlic] Native encryption left worker=%d job=%s active=%d waiting=%d\n",
+               worker_id, job_id, active, waiting);
+    log_encrypt_resources(worker_id, job_id, "native_left");
+}
+
+static void native_operation(const char *job_id, const char *operation, const char *phase,
+                             int result, int operation_errno) {
+    static _Thread_local unsigned long long started_ms;
+    if (strcmp(phase, "after") == 0 && result >= 0) operation_errno = 0;
+    struct timespec now;
+    struct rusage usage;
+    int clock_ok = clock_gettime(CLOCK_MONOTONIC, &now) == 0;
+    int usage_ok = getrusage(RUSAGE_SELF, &usage) == 0;
+    unsigned long long monotonic_ms = clock_ok
+        ? (unsigned long long)now.tv_sec * 1000 + (unsigned long long)now.tv_nsec / 1000000 : 0;
+    unsigned long long duration_ms = 0;
+    if (strcmp(phase, "before") == 0) started_ms = monotonic_ms;
+    else if (monotonic_ms >= started_ms) duration_ms = monotonic_ms - started_ms;
+    garlic_log("[Garlic] Native operation worker=%d job=%s op=%s phase=%s result=%d errno=%d mounted=%d monotonic_ms=%llu duration_ms=%llu maxrss=%ld\n",
+               save_worker_id(), job_id, operation, phase, result, operation_errno,
+               save_is_mounted(), monotonic_ms, duration_ms,
+               usage_ok ? usage.ru_maxrss : -1L);
+    /* Persist the boundary marker before entering a call that may panic the console. */
+    if (strcmp(phase, "before") == 0) log_flush();
+}
+
+static void cleanup_encrypt_image(const char *job_id, int worker_id) {
+    if (!g_encrypt_image[0]) return;
+    if (save_native_image_may_be_mounted()) {
+        garlic_log("[Garlic] Encryption image retained: unmount failed worker=%d job=%s\n",
+                   worker_id, job_id);
+        return;
+    }
+    char bin[MAX_PATH_LEN];
+    snprintf(bin, sizeof(bin), "%s.bin", g_encrypt_image);
+    if (unlink(g_encrypt_image) < 0 && errno != ENOENT)
+        garlic_log("[Garlic] Encryption image cleanup failed worker=%d job=%s errno=%d\n",
+                   worker_id, job_id, errno);
+    if (unlink(bin) < 0 && errno != ENOENT)
+        garlic_log("[Garlic] Encryption companion cleanup failed worker=%d job=%s errno=%d\n",
+                   worker_id, job_id, errno);
+    g_encrypt_image[0] = 0;
+}
+
+static pthread_mutex_t g_upload_backoff_mutex = PTHREAD_MUTEX_INITIALIZER;
+static time_t g_upload_retry_after;
+static unsigned int g_upload_failures;
+
+static void upload_backoff_wait(void) {
+    for (;;) {
+        pthread_mutex_lock(&g_upload_backoff_mutex);
+        time_t now = time(NULL);
+        unsigned int remaining = g_upload_retry_after > now
+            ? (unsigned int)(g_upload_retry_after - now) : 0;
+        pthread_mutex_unlock(&g_upload_backoff_mutex);
+        if (!remaining) return;
+        sleep(remaining);
+    }
+}
+
+static void upload_backoff_record_failure(void) {
+    pthread_mutex_lock(&g_upload_backoff_mutex);
+    time_t now = time(NULL);
+    unsigned int remaining = g_upload_retry_after > now
+        ? (unsigned int)(g_upload_retry_after - now) : 0;
+    g_upload_failures = upload_backoff_next(g_upload_failures, remaining);
+    if (!remaining) g_upload_retry_after = now + upload_backoff_seconds(g_upload_failures);
+    garlic_log("[Garlic] Upload server 5xx: pausing HTTP claims for %us (failures=%u)\n",
+               (unsigned int)(g_upload_retry_after - now), g_upload_failures);
+    pthread_mutex_unlock(&g_upload_backoff_mutex);
+}
+
+static void upload_backoff_record_success(void) {
+    pthread_mutex_lock(&g_upload_backoff_mutex);
+    g_upload_failures = 0;
+    g_upload_retry_after = 0;
+    pthread_mutex_unlock(&g_upload_backoff_mutex);
+}
 
 static void worker_log(worker_config_t *cfg, const char *job_id,
                        const char *level, const char *msg) {
@@ -232,7 +406,9 @@ static void worker_set_status(worker_config_t *cfg, const char *job_id,
             snprintf(body, sizeof(body),
                 "{\"type\":\"status\",\"job_id\":\"%s\",\"status\":\"%s\"}",
                 job_id, status);
-        tcp_send_msg(g_tcp, body);
+        if (tcp_send_msg(g_tcp, body) < 0)
+            garlic_log("[TCP] Status send failed worker=%d job=%s status=%s\n",
+                       save_worker_id(), job_id, status);
     } else {
         char path[MAX_PATH_LEN];
         snprintf(path, sizeof(path), "/api/worker/jobs/%s/status", job_id);
@@ -243,7 +419,10 @@ static void worker_set_status(worker_config_t *cfg, const char *job_id,
             snprintf(body, sizeof(body), "{\"status\":\"%s\"}", status);
         http_response_t *resp = calloc(1, sizeof(*resp));
         if (resp) {
-            http_post_json(cfg->server_host, cfg->server_port, path, body, cfg->worker_key, resp);
+            int rc = http_post_json(cfg->server_host, cfg->server_port, path, body, cfg->worker_key, resp);
+            if (rc < 0 || resp->status < 200 || resp->status >= 300)
+                garlic_log("[Garlic] Status update failed worker=%d job=%s status=%s transport=%d http=%d\n",
+                           save_worker_id(), job_id, status, rc, resp->status);
             free(resp);
         }
     }
@@ -255,75 +434,10 @@ static int is_ps5_sidecar(const char *name) {
            strcmp(name, "chives.json") == 0;
 }
 
-static int flatten_single_save_directory(const char *files_dir, char *save_name, size_t save_name_size) {
-    char root_sfo[MAX_PATH_LEN];
-    snprintf(root_sfo, sizeof(root_sfo), "%s/sce_sys/param.sfo", files_dir);
-    struct stat root_st;
-    if (stat(root_sfo, &root_st) == 0 && S_ISREG(root_st.st_mode)) return 0;
-
-    char preferred[MAX_PATH_LEN] = {0};
-    if (save_name && save_name[0]) snprintf(preferred, sizeof(preferred), "%s", save_name);
-    char chives_path[MAX_PATH_LEN], chives_json[CHIVES_MAX_JSON + 1] = {0};
-    snprintf(chives_path, sizeof(chives_path), "%s/chives.json", files_dir);
-    int chives_fd = open(chives_path, O_RDONLY);
-    if (chives_fd >= 0) {
-        ssize_t chives_size = read(chives_fd, chives_json, CHIVES_MAX_JSON);
-        close(chives_fd);
-        if (chives_size > 0 && !preferred[0])
-            json_get_string(chives_json, "save_directory", preferred, sizeof(preferred));
-    }
-    for (;;) {
-        DIR *root = opendir(files_dir);
-        if (!root) return -1;
-        char only[MAX_PATH_LEN] = {0};
-        int entries = 0;
-        struct dirent *ent;
-        while ((ent = readdir(root))) {
-            if (ent->d_name[0] == '.' || is_ps5_sidecar(ent->d_name)) continue;
-            if (preferred[0] && strcmp(ent->d_name, preferred) != 0) continue;
-            entries++;
-            snprintf(only, sizeof(only), "%s", ent->d_name);
-        }
-        closedir(root);
-        if (preferred[0] && !entries) {
-            if (strncmp(preferred, "sdimg_", 6) == 0) return -1;
-            char with_prefix[MAX_PATH_LEN];
-            snprintf(with_prefix, sizeof(with_prefix), "sdimg_%s", preferred);
-            snprintf(preferred, sizeof(preferred), "%s", with_prefix);
-            continue;
-        }
-        if (entries != 1) return 0;
-
-        char nested[MAX_PATH_LEN],staging[MAX_PATH_LEN];
-        snprintf(nested, sizeof(nested), "%s/%s", files_dir, only);
-        snprintf(staging, sizeof(staging), "%s.flatten", files_dir);
-        struct stat st;
-        if (stat(nested, &st) < 0 || !S_ISDIR(st.st_mode)) return 0;
-        if (save_name && save_name_size && !save_name[0])
-            snprintf(save_name, save_name_size, "%s", only);
-        rmdir(staging);
-        if (rename(nested,staging) < 0) return -1;
-
-        DIR *sub = opendir(staging);
-        if (!sub) return -1;
-        while ((ent = readdir(sub))) {
-            if (ent->d_name[0] == '.') continue;
-            char src[MAX_PATH_LEN], dst[MAX_PATH_LEN];
-            snprintf(src, sizeof(src), "%s/%s", staging, ent->d_name);
-            snprintf(dst, sizeof(dst), "%s/%s", files_dir, ent->d_name);
-            if (rename(src, dst) < 0) {
-                closedir(sub);
-                return -1;
-            }
-        }
-        closedir(sub);
-        if (rmdir(staging) < 0) return -1;
-        preferred[0] = '\0';
-    }
-}
-
+/* -1 download, -2 extraction, -3 save-directory layout. */
 static int worker_download_files(worker_config_t *cfg, const char *job_id,
-                                 const char *work_dir, char *save_name, size_t save_name_size) {
+                                 const char *work_dir, char *save_name, size_t save_name_size,
+                                 int direct_layout) {
     char zip_path[MAX_PATH_LEN];
     snprintf(zip_path, sizeof(zip_path), "%s/files.zip", work_dir);
 
@@ -373,22 +487,34 @@ static int worker_download_files(worker_config_t *cfg, const char *job_id,
     snprintf(files_dir, sizeof(files_dir), "%s/files", work_dir);
     mkdir(files_dir, 0777);
 
-    int count = zip_extract_file(zip_path, files_dir);
+    if (direct_layout)
+        garlic_log("[Garlic] Input layout worker=%d job=%s mode=direct-extract\n",
+                   save_worker_id(), job_id);
+    int count = direct_layout
+        ? zip_extract_single_save(zip_path, files_dir, save_name, save_name_size)
+        : zip_extract_file(zip_path, files_dir);
+    if (count == -2) return -3;
     if (count <= 0) {
-        garlic_log("[Garlic] No files extracted from ZIP\n");
-        return -1;
+        garlic_log("[Garlic] ZIP extraction failed worker=%d job=%s count=%d\n",
+                   save_worker_id(), job_id, count);
+        return -2;
     }
-
-    if (flatten_single_save_directory(files_dir, save_name, save_name_size) < 0) {
-        garlic_log("[Garlic] Failed to flatten enclosing save directory\n");
-        return -1;
-    }
+    if (!direct_layout &&
+        flatten_single_save_directory(files_dir, save_name, save_name_size,
+                                      job_id, save_worker_id()) < 0)
+        return -3;
     garlic_log("[Garlic] Downloaded and extracted %d files\n", count);
+    garlic_log("[Garlic] Job stage worker=%d job=%s stage=input_extracted files=%d\n",
+               save_worker_id(), job_id, count);
     return 0;
 }
 
 static int worker_upload_result(worker_config_t *cfg, const char *job_id,
                                 const char *zip_path) {
+    if (save_native_halted()) {
+        garlic_log("[Garlic] Result upload blocked by native mount safety halt job=%s\n", job_id);
+        return -1;
+    }
     if (g_transport_mode == 1 && g_tcp) {
         struct stat st;
         if (stat(zip_path, &st) < 0) return -1;
@@ -408,9 +534,19 @@ static int worker_upload_result(worker_config_t *cfg, const char *job_id,
     } else {
         char base_path[MAX_PATH_LEN];
         snprintf(base_path, sizeof(base_path), "/api/worker/jobs/%s/result", job_id);
-        return http_upload_file_chunked(cfg->server_host, cfg->server_port,
-                                        base_path, zip_path, cfg->worker_key);
+        int rc = http_upload_file_chunked(cfg->server_host, cfg->server_port,
+                                          base_path, zip_path, cfg->worker_key);
+        if (rc == HTTP_UPLOAD_SERVER_ERROR) g_upload_server_error = 1;
+        if (rc == 0 && g_current_ppr_job) upload_backoff_record_success();
+        return rc;
     }
+}
+
+static void worker_log_input_failure(worker_config_t *cfg, const char *job_id, int rc) {
+    const char *message = rc == -1 ? "Failed to download input files" :
+                          rc == -2 ? "Failed to extract input ZIP" :
+                                     "Failed to prepare input save directory";
+    worker_log(cfg, job_id, "ERROR", message);
 }
 
 /* ── Copy all files from a mounted save to result dir ──────────── */
@@ -560,7 +696,7 @@ static int find_ps4_companion_bin(const char *image_path, char *out, size_t out_
  * to <data_path>.bin. Returns 0 on success, -1 on copy failure. */
 static int stage_save_to_data(const char *src_path, const char *data_path) {
     if (copy_file(src_path, data_path) < 0) {
-        unlink(data_path);
+        if (!save_native_image_may_be_mounted()) unlink(data_path);
         return -1;
     }
 
@@ -568,7 +704,7 @@ static int stage_save_to_data(const char *src_path, const char *data_path) {
     int hfd = open(src_path, O_RDONLY);
     if (hfd < 0) {
         garlic_log("[Garlic] PS4 stage: cannot re-open %s (errno %d)\n", src_path, errno);
-        unlink(data_path);
+        if (!save_native_image_may_be_mounted()) unlink(data_path);
         return -1;
     }
     uint8_t hdr = 0;
@@ -579,7 +715,7 @@ static int stage_save_to_data(const char *src_path, const char *data_path) {
     char src_bin[MAX_PATH_LEN], dst_bin[MAX_PATH_LEN];
     if (find_ps4_companion_bin(src_path, src_bin, sizeof(src_bin)) < 0) {
         garlic_log("[Garlic] PS4 stage: no companion .bin found in dir of %s\n", src_path);
-        unlink(data_path);
+        if (!save_native_image_may_be_mounted()) unlink(data_path);
         return -1;
     }
     snprintf(dst_bin, sizeof(dst_bin), "%s.bin", data_path);
@@ -587,7 +723,7 @@ static int stage_save_to_data(const char *src_path, const char *data_path) {
         garlic_log("[Garlic] PS4 stage: copy %s -> %s failed (errno %d)\n",
                    src_bin, dst_bin, errno);
         unlink(dst_bin);
-        unlink(data_path);
+        if (!save_native_image_may_be_mounted()) unlink(data_path);
         return -1;
     }
     chmod(dst_bin, 0755);
@@ -707,8 +843,9 @@ static int validate_copied_files(const char *src, const char *dst,
 static int process_decrypt(worker_config_t *cfg, const char *job_id,
                            const char *params, const char *work_dir) {
     worker_log(cfg, job_id, "INFO", "Downloading files...");
-    if (worker_download_files(cfg, job_id, work_dir, NULL, 0) < 0) {
-        worker_log(cfg, job_id, "ERROR", "Failed to download files");
+    int input_rc = worker_download_files(cfg, job_id, work_dir, NULL, 0, 0);
+    if (input_rc < 0) {
+        worker_log_input_failure(cfg, job_id, input_rc);
         return -1;
     }
 
@@ -783,7 +920,8 @@ static int process_decrypt(worker_config_t *cfg, const char *job_id,
             else
                 worker_logf(cfg, job_id, "WARNING",
                             "Failed to mount %s (rc=%d)", basename, mret);
-            unlink(data_path);
+            if (!save_native_image_may_be_mounted()) unlink(data_path);
+            if (save_native_halted()) return -1;
             continue;
         }
 
@@ -799,7 +937,7 @@ static int process_decrypt(worker_config_t *cfg, const char *job_id,
                                   !include_sce_sys) < 0) {
             worker_log(cfg, job_id, "ERROR", "Decrypted output is missing or truncated");
             save_unmount();
-            unlink(data_path);
+            if (!save_native_image_may_be_mounted()) unlink(data_path);
             return -1;
         }
         if (!detect_is_ps4(data_path)) {
@@ -815,13 +953,13 @@ static int process_decrypt(worker_config_t *cfg, const char *job_id,
                 if (install_sfo_file(result_sfo, real_sfo, (uint32_t)real_sfo_len) < 0) {
                     worker_log(cfg, job_id, "ERROR", "Failed to write real param.sfo into decrypted output");
                     save_unmount();
-                    unlink(data_path);
+                    if (!save_native_image_may_be_mounted()) unlink(data_path);
                     return -1;
                 }
             } else if (zero_sfo) {
                 worker_log(cfg, job_id, "ERROR", "Cannot recover real param.sfo for chives.json export");
                 save_unmount();
-                unlink(data_path);
+                if (!save_native_image_may_be_mounted()) unlink(data_path);
                 return -1;
             }
             char nested_chives[MAX_PATH_LEN];
@@ -831,7 +969,7 @@ static int process_decrypt(worker_config_t *cfg, const char *job_id,
             }
         }
         save_unmount();
-        unlink(data_path);
+        if (!save_native_image_may_be_mounted()) unlink(data_path);
         processed++;
     }
 
@@ -992,8 +1130,9 @@ static int process_encrypt_multi(worker_config_t *cfg, const char *job_id,
                                  const char *params, const char *work_dir,
                                  int is_ps4_job) {
     worker_log(cfg, job_id, "INFO", "Downloading multi-save files...");
-    if (worker_download_files(cfg, job_id, work_dir, NULL, 0) < 0) {
-        worker_log(cfg, job_id, "ERROR", "Failed to download files");
+    int input_rc = worker_download_files(cfg, job_id, work_dir, NULL, 0, 0);
+    if (input_rc < 0) {
+        worker_log_input_failure(cfg, job_id, input_rc);
         return -1;
     }
 
@@ -1121,8 +1260,10 @@ static int process_encrypt_single(worker_config_t *cfg, const char *job_id,
         json_get_string(params, "savename", savename, sizeof(savename));
     if (!files_staged) {
         worker_log(cfg, job_id, "INFO", "Downloading files...");
-        if (worker_download_files(cfg, job_id, work_dir, savename, sizeof(savename)) < 0) {
-            worker_log(cfg, job_id, "ERROR", "Failed to download files");
+        int input_rc = worker_download_files(cfg, job_id, work_dir,
+                                             savename, sizeof(savename), 1);
+        if (input_rc < 0) {
+            worker_log_input_failure(cfg, job_id, input_rc);
             return -1;
         }
     }
@@ -1215,6 +1356,9 @@ static int process_encrypt_single(worker_config_t *cfg, const char *job_id,
     char img_path[MAX_PATH_LEN];
     if (garlic_staging_path(img_path, sizeof(img_path), save_worker_id(), 0, savename) < 0)
         return -1;
+    snprintf(g_encrypt_image, sizeof(g_encrypt_image), "%s", img_path);
+    garlic_log("[Garlic] Encryption stage worker=%d job=%s stage=pfs_prepare bytes=%llu\n",
+               save_worker_id(), job_id, (unsigned long long)data_size);
     uint8_t original_key[0x20] = {0};
     int has_original_key = 0;
     {
@@ -1258,6 +1402,10 @@ static int process_encrypt_single(worker_config_t *cfg, const char *job_id,
 
     char original_image[MAX_PATH_LEN];
     snprintf(original_image, sizeof(original_image), "%s/PS5IMAGE", files_dir);
+    if (native_encrypt_enter(cfg->native_encrypt_workers, save_worker_id(), job_id) < 0) {
+        worker_log(cfg, job_id, "ERROR", "Native encryption stopped by mount safety halt");
+        return -1;
+    }
     ps5param_capture_for_image(NULL);
     g_regen_source_sfo_len = 0;
     struct stat original_st;
@@ -1303,10 +1451,17 @@ static int process_encrypt_single(worker_config_t *cfg, const char *job_id,
 
     if (use_original) {
         worker_log(cfg, job_id, "INFO", "Reusing original PS5 PFS image...");
-        if (copy_file(original_image, img_path) < 0 ||
-            save_mount_new(img_path, has_original_key ? original_key : NULL) < 0) {
+        if (copy_file(original_image, img_path) < 0) {
+            worker_log(cfg, job_id, "ERROR", "Failed to copy original PFS image");
+            return -1;
+        }
+        native_operation(job_id, "mount_original", "before", 0, 0);
+        int mount_result = save_mount_new(img_path, has_original_key ? original_key : NULL);
+        int mount_errno = errno;
+        native_operation(job_id, "mount_original", "after", mount_result, mount_errno);
+        if (mount_result < 0) {
             worker_log(cfg, job_id, "ERROR", "Failed to mount original PFS image");
-            unlink(img_path);
+            if (!save_native_image_may_be_mounted()) unlink(img_path);
             return -1;
         }
         ps5param_capture_for_image(img_path);
@@ -1314,31 +1469,50 @@ static int process_encrypt_single(worker_config_t *cfg, const char *job_id,
         worker_logf(cfg, job_id, "INFO", "Creating %s PFS image (%llu bytes)...",
                     is_ps4_job ? "PS4" : "PS5", (unsigned long long)data_size);
         if (is_ps4_job) {
-            if (save_create_pfs_ps4(img_path, data_size) < 0) {
+            native_operation(job_id, "create_ps4", "before", 0, 0);
+            int created = save_create_pfs_ps4(img_path, data_size);
+            int create_errno = errno;
+            native_operation(job_id, "create_ps4", "after", created, create_errno);
+            if (created < 0) {
                 worker_log(cfg, job_id, "ERROR", "Failed to create PS4 PFS image");
                 return -1;
             }
-            if (save_mount_new_ps4(img_path) < 0) {
+            native_operation(job_id, "mount_ps4", "before", 0, 0);
+            int mounted = save_mount_new_ps4(img_path);
+            int mount_errno = errno;
+            native_operation(job_id, "mount_ps4", "after", mounted, mount_errno);
+            if (mounted < 0) {
                 worker_log(cfg, job_id, "ERROR", "Failed to mount new PS4 PFS");
-                unlink(img_path);
-                char bin[MAX_PATH_LEN]; snprintf(bin, sizeof(bin), "%s.bin", img_path); unlink(bin);
+                if (!save_native_image_may_be_mounted()) unlink(img_path);
+                if (!save_native_image_may_be_mounted()) {
+                    char bin[MAX_PATH_LEN]; snprintf(bin, sizeof(bin), "%s.bin", img_path); unlink(bin);
+                }
                 return -1;
             }
         } else {
+            native_operation(job_id, "create_pfs", "before", 0, 0);
             int created = has_chives
                 ? save_create_pfs_chives(img_path, &original_geometry, physical_sfo)
                 : save_create_pfs(img_path, data_size, saveblocks > 0 || original_size > 0);
+            int create_errno = errno;
+            native_operation(job_id, "create_pfs", "after", created, create_errno);
             if (created < 0) {
                 worker_log(cfg, job_id, "ERROR", "Failed to create PFS image");
                 return -1;
             }
-            if (save_mount_new(img_path, has_original_key ? original_key : NULL) < 0) {
+            native_operation(job_id, "mount_pfs", "before", 0, 0);
+            int mounted = save_mount_new(img_path, has_original_key ? original_key : NULL);
+            int mount_errno = errno;
+            native_operation(job_id, "mount_pfs", "after", mounted, mount_errno);
+            if (mounted < 0) {
                 worker_log(cfg, job_id, "ERROR", "Failed to mount new PFS");
-                unlink(img_path);
+                if (!save_native_image_may_be_mounted()) unlink(img_path);
                 return -1;
             }
         }
     }
+    garlic_log("[Garlic] Encryption stage worker=%d job=%s stage=mounted\n",
+               save_worker_id(), job_id);
     unlink(original_image);
     if (has_chives) {
         char chives_path[MAX_PATH_LEN];
@@ -1377,6 +1551,8 @@ static int process_encrypt_single(worker_config_t *cfg, const char *job_id,
         return -1;
     }
     sync();
+    garlic_log("[Garlic] Encryption stage worker=%d job=%s stage=copied\n",
+               save_worker_id(), job_id);
 
     {
         int preserve_sce_sys = is_ps4_job && use_original && !upload_zero_sfo;
@@ -1435,20 +1611,37 @@ static int process_encrypt_single(worker_config_t *cfg, const char *job_id,
         }
     }
 
-    if (save_unmount() < 0) {
+    native_operation(job_id, "unmount_pfs", "before", 0, 0);
+    int unmount_result = save_unmount();
+    int unmount_errno = errno;
+    native_operation(job_id, "unmount_pfs", "after", unmount_result, unmount_errno);
+    if (unmount_result < 0) {
         worker_log(cfg, job_id, "ERROR", "Cannot finalize save: unmount failed");
         return -1;
     }
-    if (!is_ps4_job && has_chives && original_geometry.fs_ext && !use_original &&
-        chives_ppr_convert_cow(img_path, &original_geometry) < 0) {
-        unlink(img_path);
-        worker_log(cfg, job_id, "ERROR", "Cannot finalize the populated CoW image");
-        return -1;
+    garlic_log("[Garlic] Encryption stage worker=%d job=%s stage=unmounted\n",
+               save_worker_id(), job_id);
+    if (!is_ps4_job && has_chives && original_geometry.fs_ext && !use_original) {
+        native_operation(job_id, "convert_cow", "before", 0, 0);
+        int convert_result = chives_ppr_convert_cow(img_path, &original_geometry);
+        int convert_errno = errno;
+        native_operation(job_id, "convert_cow", "after", convert_result, convert_errno);
+        if (convert_result < 0) {
+            if (!save_native_image_may_be_mounted()) unlink(img_path);
+            worker_log(cfg, job_id, "ERROR", "Cannot finalize the populated CoW image");
+            return -1;
+        }
     }
+    garlic_log("[Garlic] Encryption stage worker=%d job=%s stage=pre_sfo_finalize\n",
+               save_worker_id(), job_id);
     worker_logf(cfg, job_id, "INFO", "PS5PARAM finalization: preserve=%d sidecar=%d enc_sfo_len=%u",
                 preserve_sidecar, has_sidecar, enc_sfo_len);
     if (preserve_sidecar) {
-        if (ps5param_restore_blob(img_path, saved_sidecar) < 0) {
+        native_operation(job_id, "restore_sfo_blob", "before", 0, 0);
+        int restored = ps5param_restore_blob(img_path, saved_sidecar);
+        int restore_errno = errno;
+        native_operation(job_id, "restore_sfo_blob", "after", restored, restore_errno);
+        if (restored < 0) {
             unlink(saved_sidecar);
             worker_log(cfg, job_id, "ERROR", "Failed to restore original PS5PARAM blob");
             return -1;
@@ -1461,9 +1654,12 @@ static int process_encrypt_single(worker_config_t *cfg, const char *job_id,
             worker_log(cfg, job_id, "INFO",
                        "Physical container has no param.sfo; preserving its original layout");
         } else {
+            native_operation(job_id, "finalize_sfo", "before", 0, 0);
             int wr = enc_sfo_len ? finalize_ps5_sfo(img_path, enc_sfo, enc_sfo_len, 1) : -1;
+            int finalize_errno = errno;
+            native_operation(job_id, "finalize_sfo", "after", wr, finalize_errno);
             if (wr < 0) {
-                unlink(img_path);
+                if (!save_native_image_may_be_mounted()) unlink(img_path);
                 worker_logf(cfg, job_id, "ERROR", "%s",
                             ps5param_error()[0] ? ps5param_error() : "Cannot read complete final PS5 param.sfo; output was not published");
                 return -1;
@@ -1472,19 +1668,26 @@ static int process_encrypt_single(worker_config_t *cfg, const char *job_id,
         }
     } else if (!use_original && upload_zero_sfo) {
         unlink(saved_sidecar);
-        if (!enc_sfo_len ||
-            verify_physical_sfo(img_path, original_key, enc_sfo, enc_sfo_len) < 0) {
-            unlink(img_path);
+        native_operation(job_id, "verify_physical_sfo", "before", 0, 0);
+        int verified = enc_sfo_len
+            ? verify_physical_sfo(img_path, original_key, enc_sfo, enc_sfo_len) : -1;
+        int verify_errno = errno;
+        native_operation(job_id, "verify_physical_sfo", "after", verified, verify_errno);
+        if (verified < 0) {
+            if (!save_native_image_may_be_mounted()) unlink(img_path);
             worker_log(cfg, job_id, "ERROR",
                        "Cannot read complete final PS5 param.sfo; output was not published");
             return -1;
         }
         worker_log(cfg, job_id, "INFO", "Physical-SFO finalized by exact native remount read-back");
     } else if (has_sidecar && enc_sfo_len) {
+        native_operation(job_id, "write_sfo", "before", 0, 0);
         int wr = ps5param_write_sfo(img_path, enc_sfo, enc_sfo_len);
+        int write_errno = errno;
+        native_operation(job_id, "write_sfo", "after", wr, write_errno);
         if (wr < 0) {
             unlink(saved_sidecar);
-            unlink(img_path);
+            if (!save_native_image_may_be_mounted()) unlink(img_path);
             worker_logf(cfg, job_id, "ERROR", "PS5PARAM blob write failed (%d), read-back=%d ioctl=%d errno=%d",
                         wr, g_ps5param_last_read_size,
                         g_ps5param_last_ioctl_result, g_ps5param_last_ioctl_errno);
@@ -1496,6 +1699,9 @@ static int process_encrypt_single(worker_config_t *cfg, const char *job_id,
         unlink(saved_sidecar);
     }
 
+    garlic_log("[Garlic] Encryption stage worker=%d job=%s stage=finalized\n",
+               save_worker_id(), job_id);
+    native_encrypt_leave(save_worker_id(), job_id);
     /* Copy result to result dir and zip */
     char result_dir[MAX_PATH_LEN];
     snprintf(result_dir, sizeof(result_dir), "%s/result", work_dir);
@@ -1506,10 +1712,10 @@ static int process_encrypt_single(worker_config_t *cfg, const char *job_id,
     if (copy_file(img_path, result_save) < 0) {
         worker_log(cfg, job_id, "ERROR", "Failed to copy finalized save to the result");
         unlink(result_save);
-        unlink(img_path);
+        if (!save_native_image_may_be_mounted()) unlink(img_path);
         return -1;
     }
-    unlink(img_path);
+    if (!save_native_image_may_be_mounted()) unlink(img_path);
 
     /* PS4: include the companion sealed-key .bin in the result zip */
     if (is_ps4_job) {
@@ -1540,6 +1746,8 @@ static int process_encrypt_single(worker_config_t *cfg, const char *job_id,
         return -1;
     }
 
+    garlic_log("[Garlic] Encryption stage worker=%d job=%s stage=uploaded\n",
+               save_worker_id(), job_id);
     worker_log(cfg, job_id, "INFO", "Encrypt complete");
     return 0;
 }
@@ -1561,8 +1769,9 @@ static int process_resign(worker_config_t *cfg, const char *job_id,
     }
 
     worker_log(cfg, job_id, "INFO", "Downloading files...");
-    if (worker_download_files(cfg, job_id, work_dir, NULL, 0) < 0) {
-        worker_log(cfg, job_id, "ERROR", "Failed to download files");
+    int input_rc = worker_download_files(cfg, job_id, work_dir, NULL, 0, 0);
+    if (input_rc < 0) {
+        worker_log_input_failure(cfg, job_id, input_rc);
         return -1;
     }
 
@@ -1606,7 +1815,8 @@ static int process_resign(worker_config_t *cfg, const char *job_id,
                 worker_log(cfg, job_id, "ERROR", "Corrupted save! Is your FTP server set to binary mode?");
             else
                 worker_logf(cfg, job_id, "WARNING", "Failed to mount %s", basename);
-            unlink(data_path);
+            if (!save_native_image_may_be_mounted()) unlink(data_path);
+            if (save_native_halted()) return -1;
             continue;
         }
 
@@ -1622,7 +1832,7 @@ static int process_resign(worker_config_t *cfg, const char *job_id,
         if (patch_sfo_account(sfo_path, new_aid, NULL) < 0) {
             worker_logf(cfg, job_id, "WARNING", "Cannot patch and verify param.sfo for %s", basename);
             save_unmount();
-            unlink(data_path);
+            if (!save_native_image_may_be_mounted()) unlink(data_path);
             continue;
         }
 
@@ -1640,14 +1850,14 @@ static int process_resign(worker_config_t *cfg, const char *job_id,
             if (!resign_sfo_len) {
                 worker_logf(cfg, job_id, "WARNING", "Cannot read final param.sfo for %s", basename);
                 save_unmount();
-                unlink(data_path);
+                if (!save_native_image_may_be_mounted()) unlink(data_path);
                 continue;
             }
         }
 
         if (save_unmount() < 0) {
             worker_logf(cfg, job_id, "WARNING", "Cannot finalize %s", basename);
-            unlink(data_path);
+            if (!save_native_image_may_be_mounted()) unlink(data_path);
             continue;
         }
 
@@ -1656,7 +1866,7 @@ static int process_resign(worker_config_t *cfg, const char *job_id,
             int wr = ps5param_write_sfo(data_path, resign_sfo, resign_sfo_len);
             if (wr < 0) {
                 worker_logf(cfg, job_id, "WARNING", "PS5PARAM blob write failed for %s (%d)", basename, wr);
-                unlink(data_path);
+                if (!save_native_image_may_be_mounted()) unlink(data_path);
                 continue;
             }
             worker_logf(cfg, job_id, "INFO",
@@ -1671,7 +1881,7 @@ static int process_resign(worker_config_t *cfg, const char *job_id,
         if (copy_file(data_path, result_save) < 0) {
             worker_logf(cfg, job_id, "WARNING", "Failed to copy resigned %s to the result", basename);
             unlink(result_save);
-            unlink(data_path);
+            if (!save_native_image_may_be_mounted()) unlink(data_path);
             continue;
         }
 
@@ -1685,12 +1895,12 @@ static int process_resign(worker_config_t *cfg, const char *job_id,
                 unlink(result_save);
                 unlink(dst_bin);
                 unlink(src_bin);
-                unlink(data_path);
+                if (!save_native_image_may_be_mounted()) unlink(data_path);
                 continue;
             }
             unlink(src_bin);
         }
-        unlink(data_path);
+        if (!save_native_image_may_be_mounted()) unlink(data_path);
         processed++;
     }
 
@@ -1732,8 +1942,9 @@ static int process_reregion(worker_config_t *cfg, const char *job_id,
     }
 
     worker_log(cfg, job_id, "INFO", "Downloading files...");
-    if (worker_download_files(cfg, job_id, work_dir, NULL, 0) < 0) {
-        worker_log(cfg, job_id, "ERROR", "Failed to download files");
+    int input_rc = worker_download_files(cfg, job_id, work_dir, NULL, 0, 0);
+    if (input_rc < 0) {
+        worker_log_input_failure(cfg, job_id, input_rc);
         return -1;
     }
 
@@ -1790,7 +2001,7 @@ static int process_reregion(worker_config_t *cfg, const char *job_id,
         }
         save_unmount();
     }
-    unlink(data_path);
+    if (!save_native_image_may_be_mounted()) unlink(data_path);
 
     if (!have_keystone) {
         worker_log(cfg, job_id, "ERROR", "Failed to extract keystone from sample");
@@ -1835,7 +2046,8 @@ static int process_reregion(worker_config_t *cfg, const char *job_id,
                 worker_log(cfg, job_id, "ERROR", "Corrupted save! Is your FTP server set to binary mode?");
             else
                 worker_logf(cfg, job_id, "WARNING", "Failed to mount %s", basename);
-            unlink(data_path);
+            if (!save_native_image_may_be_mounted()) unlink(data_path);
+            if (save_native_halted()) return -1;
             continue;
         }
 
@@ -1852,7 +2064,7 @@ static int process_reregion(worker_config_t *cfg, const char *job_id,
         if (patch_sfo_account(sfo_path, new_aid, NULL) < 0) {
             worker_logf(cfg, job_id, "WARNING", "Cannot patch and verify param.sfo for %s", basename);
             save_unmount();
-            unlink(data_path);
+            if (!save_native_image_may_be_mounted()) unlink(data_path);
             continue;
         }
 
@@ -1865,7 +2077,7 @@ static int process_reregion(worker_config_t *cfg, const char *job_id,
         if (ks_written != KEYSTONE_SIZE) {
             worker_logf(cfg, job_id, "WARNING", "Cannot write complete keystone for %s", basename);
             save_unmount();
-            unlink(data_path);
+            if (!save_native_image_may_be_mounted()) unlink(data_path);
             continue;
         }
         sync();
@@ -1884,14 +2096,14 @@ static int process_reregion(worker_config_t *cfg, const char *job_id,
             if (!rereg_sfo_len) {
                 worker_logf(cfg, job_id, "WARNING", "Cannot read final param.sfo for %s", basename);
                 save_unmount();
-                unlink(data_path);
+                if (!save_native_image_may_be_mounted()) unlink(data_path);
                 continue;
             }
         }
 
         if (save_unmount() < 0) {
             worker_logf(cfg, job_id, "WARNING", "Cannot finalize %s", basename);
-            unlink(data_path);
+            if (!save_native_image_may_be_mounted()) unlink(data_path);
             continue;
         }
 
@@ -1900,7 +2112,7 @@ static int process_reregion(worker_config_t *cfg, const char *job_id,
             int wr = ps5param_write_sfo(data_path, rereg_sfo, rereg_sfo_len);
             if (wr < 0) {
                 worker_logf(cfg, job_id, "WARNING", "PS5PARAM blob write failed for %s (%d)", basename, wr);
-                unlink(data_path);
+                if (!save_native_image_may_be_mounted()) unlink(data_path);
                 continue;
             }
         }
@@ -1910,10 +2122,10 @@ static int process_reregion(worker_config_t *cfg, const char *job_id,
         if (copy_file(data_path, result_save) < 0) {
             worker_logf(cfg, job_id, "WARNING", "Failed to copy reregioned %s to the result", basename);
             unlink(result_save);
-            unlink(data_path);
+            if (!save_native_image_may_be_mounted()) unlink(data_path);
             continue;
         }
-        unlink(data_path);
+        if (!save_native_image_may_be_mounted()) unlink(data_path);
         processed++;
     }
 
@@ -1996,6 +2208,13 @@ static void worker_http_connection(worker_config_t *cfg, int worker_index) {
     int next_platform_idx = 0;
 
     while (1) {
+        if (save_native_halted()) {
+            garlic_log("[Garlic] Native mount safety halt: HTTP worker=%d stopped claiming jobs\n",
+                       worker_index);
+            log_flush();
+            for (;;) sleep(60);
+        }
+        upload_backoff_wait();
         http_response_t *resp = calloc(1, sizeof(*resp));
         if (!resp) {
             sleep(cfg->poll_interval);
@@ -2026,8 +2245,7 @@ static void worker_http_connection(worker_config_t *cfg, int worker_index) {
              * download the latest ELF from /api/worker/update, pipe it into
              * local elfldr on 127.0.0.1:9021, then SIGKILL ourselves. The
              * new binary elfldr just loaded takes over from here. */
-            garlic_log("[Garlic] Server rejected worker as outdated (426). "
-                       "Body: %.200s\n", resp->body);
+            garlic_log("[Garlic] Server rejected worker as outdated (426)\n");
             free(resp);
             worker_self_update(cfg);
             /* If self_update returned we couldn't update; back off and retry */
@@ -2067,7 +2285,21 @@ static void worker_http_connection(worker_config_t *cfg, int worker_index) {
 
         /* Set status running */
         g_last_error[0] = '\0';
-        worker_set_status(cfg, job_id, "running", NULL);
+        g_upload_server_error = 0;
+        g_current_ppr_job = strcmp(operation, "ppr_derive") == 0;
+        g_encrypt_image[0] = 0;
+        int is_encrypt_job = strcmp(operation, "encrypt") == 0 ||
+                             strcmp(operation, "createsave") == 0;
+        int old_cancel_state = PTHREAD_CANCEL_ENABLE;
+        if (is_encrypt_job) pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel_state);
+        if (is_encrypt_job &&
+            encrypt_gate_enter(cfg->encrypt_workers < cfg->encrypt_admission_workers
+                               ? cfg->encrypt_workers : cfg->encrypt_admission_workers,
+                               worker_index, job_id) < 0) {
+            pthread_setcancelstate(old_cancel_state, NULL);
+            continue;
+        }
+        if (!is_encrypt_job) worker_set_status(cfg, job_id, "running", NULL);
 
         /* Create work directory */
         char work_dir[MAX_PATH_LEN];
@@ -2085,8 +2317,12 @@ static void worker_http_connection(worker_config_t *cfg, int worker_index) {
         }
         else if (strcmp(operation, "decrypt") == 0)
             result = process_decrypt(cfg, job_id, params, work_dir);
-        else if (strcmp(operation, "encrypt") == 0 || strcmp(operation, "createsave") == 0)
+        else if (strcmp(operation, "encrypt") == 0 || strcmp(operation, "createsave") == 0) {
+            worker_set_status(cfg, job_id, "running", NULL);
             result = process_encrypt(cfg, job_id, params, work_dir, is_ps4_job);
+            if (g_native_encrypt_held && save_is_mounted()) save_unmount();
+            native_encrypt_leave(worker_index, job_id);
+        }
         else if (strcmp(operation, "resign") == 0)
             result = process_resign(cfg, job_id, params, work_dir, is_ps4_job);
         else if (strcmp(operation, "reregion") == 0)
@@ -2097,6 +2333,14 @@ static void worker_http_connection(worker_config_t *cfg, int worker_index) {
             worker_logf(cfg, job_id, "ERROR", "Unknown operation: %s", operation);
         }
 
+        if (g_upload_server_error) upload_backoff_record_failure();
+
+        /* An unresolved owned mount cannot be reported as a successful job. */
+        if (save_is_mounted() && save_unmount() < 0)
+            garlic_log("[Garlic] Job cleanup unmount failed worker=%d job=%s\n", worker_index, job_id);
+        cleanup_encrypt_image(job_id, worker_index);
+        if (save_native_halted()) result = -1;
+
         /* Set final status */
         if (result == 0)
             worker_set_status(cfg, job_id, "done", NULL);
@@ -2105,12 +2349,10 @@ static void worker_http_connection(worker_config_t *cfg, int worker_index) {
             worker_set_status(cfg, job_id, "failed",
                               g_last_error[0] ? g_last_error : NULL);
 
-        /* Force unmount if still mounted */
-        if (save_is_mounted())
-            save_unmount();
-
         /* Cleanup work directory */
         delete_recursive(work_dir);
+        encrypt_gate_leave(worker_index, job_id);
+        if (is_encrypt_job) pthread_setcancelstate(old_cancel_state, NULL);
 
         garlic_log("[Garlic] Job %s complete (result=%d)\n", job_id, result);
         log_flush();
@@ -2179,6 +2421,12 @@ static void worker_tcp_connection(worker_config_t *cfg, int worker_index) {
                cfg->server_host, cfg->tcp_port);
 
     while (1) {
+        if (save_native_halted()) {
+            garlic_log("[Garlic] Native mount safety halt: TCP worker=%d stopped reconnecting\n",
+                       worker_index);
+            log_flush();
+            for (;;) sleep(60);
+        }
         garlic_log("[TCP] Connecting to %s:%d...\n", cfg->server_host, cfg->tcp_port);
         if (tcp_connect_server(&conn, cfg->server_host, cfg->tcp_port) < 0) {
             garlic_log("[TCP] Connection failed, retry in %ds\n", backoff);
@@ -2219,7 +2467,7 @@ static void worker_tcp_connection(worker_config_t *cfg, int worker_index) {
         int server_save_workers = 0;
         int has_server_allocation =
             json_get_int(resp, "save_workers", &server_save_workers) == 0;
-        cfg->save_workers = select_save_workers(cfg->concurrent_workers,
+        int selected_save_workers = select_save_workers(cfg->concurrent_workers,
             cfg->save_workers, cfg->save_workers_explicit,
             server_save_workers, has_server_allocation);
         char latest_version[32] = {0};
@@ -2234,12 +2482,13 @@ static void worker_tcp_connection(worker_config_t *cfg, int worker_index) {
         }
 
         garlic_log("[TCP] Authenticated (worker=%d, save workers=%d/%d, source=%s)\n",
-                   worker_index, cfg->save_workers, cfg->concurrent_workers,
+                   worker_index, selected_save_workers, cfg->concurrent_workers,
                    cfg->save_workers_explicit ? "local" : "server/default");
         backoff = 2;
 
         while (conn.connected) {
-            const char *ready_msg = worker_index < cfg->save_workers
+            if (save_native_halted()) break;
+            const char *ready_msg = worker_index < selected_save_workers
                 ? "{\"type\":\"ready\"}"
                 : "{\"type\":\"ready\",\"operations\":[\"ppr_derive\"]}";
             if (tcp_send_msg(&conn, ready_msg) < 0) break;
@@ -2271,6 +2520,20 @@ static void worker_tcp_connection(worker_config_t *cfg, int worker_index) {
 
             garlic_log("[TCP] Job %s: %s\n", job_id, operation);
             g_last_error[0] = '\0';
+            g_encrypt_image[0] = 0;
+            int is_encrypt_job = strcmp(operation, "encrypt") == 0 ||
+                                 strcmp(operation, "createsave") == 0;
+            int old_cancel_state = PTHREAD_CANCEL_ENABLE;
+            if (is_encrypt_job) pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel_state);
+            if (is_encrypt_job &&
+                encrypt_gate_enter(cfg->encrypt_workers < cfg->encrypt_admission_workers
+                                   ? cfg->encrypt_workers : cfg->encrypt_admission_workers,
+                                   worker_index, job_id) < 0) {
+                garlic_log("[TCP] Admission abandoned after connection loss worker=%d job=%s\n",
+                           worker_index, job_id);
+                pthread_setcancelstate(old_cancel_state, NULL);
+                break;
+            }
 
             char work_dir[MAX_PATH_LEN];
             snprintf(work_dir, sizeof(work_dir), "%s/%.8s", cfg->work_dir, job_id);
@@ -2285,9 +2548,12 @@ static void worker_tcp_connection(worker_config_t *cfg, int worker_index) {
             }
             else if (strcmp(operation, "decrypt") == 0)
                 result = process_decrypt(cfg, job_id, params, work_dir);
-            else if (strcmp(operation, "encrypt") == 0 || strcmp(operation, "createsave") == 0)
+            else if (strcmp(operation, "encrypt") == 0 || strcmp(operation, "createsave") == 0) {
                 /* TCP path is PS5-only (auth advertises ps5); pass is_ps4_job=0 */
                 result = process_encrypt(cfg, job_id, params, work_dir, 0);
+                if (g_native_encrypt_held && save_is_mounted()) save_unmount();
+                native_encrypt_leave(worker_index, job_id);
+            }
             else if (strcmp(operation, "resign") == 0)
                 result = process_resign(cfg, job_id, params, work_dir, 0);
             else if (strcmp(operation, "reregion") == 0)
@@ -2297,16 +2563,20 @@ static void worker_tcp_connection(worker_config_t *cfg, int worker_index) {
             else
                 worker_logf(cfg, job_id, "ERROR", "Unknown operation: %s", operation);
 
+            if (save_is_mounted() && save_unmount() < 0)
+                garlic_log("[TCP] Job cleanup unmount failed worker=%d job=%s\n", worker_index, job_id);
+            cleanup_encrypt_image(job_id, worker_index);
+            if (save_native_halted()) result = -1;
+
             if (result == 0)
                 worker_set_status(cfg, job_id, "done", NULL);
             else if (result < 0)
                 worker_set_status(cfg, job_id, "failed",
                                   g_last_error[0] ? g_last_error : NULL);
 
-            if (save_is_mounted())
-                save_unmount();
-
             delete_recursive(work_dir);
+            encrypt_gate_leave(worker_index, job_id);
+            if (is_encrypt_job) pthread_setcancelstate(old_cancel_state, NULL);
             garlic_log("[TCP] Job %s complete (result=%d)\n", job_id, result);
             log_flush();
 

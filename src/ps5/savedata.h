@@ -38,7 +38,13 @@ int save_worker_id(void);
  * Returns 1 for PS4, 0 for PS5, -1 on error. */
 int detect_is_ps4(const char *image_path);
 
-/* Initialize savedata subsystem: dlopen + dlsym for PprCreate, force unmount stale mounts */
+/* Validate all native destinations without unmounting unknown or stale mounts. */
+int save_native_preflight(void);
+int save_native_halted(void);
+int save_native_image_may_be_mounted(void);
+int save_native_set_lock(int fd);
+
+/* Initialize savedata subsystem: dlopen + dlsym for PprCreate. */
 void savedata_init(void);
 
 /* Mount a save image file. Copies to /data/ if not already there.
@@ -77,7 +83,7 @@ int save_is_mounted(void);
 /* Get mount point path */
 const char *save_get_mount_point(void);
 
-/* Periodic cleanup: force unmount this worker's mount only. */
+/* Periodic cleanup: release only a mount owned by this worker. */
 void save_periodic_cleanup(void);
 
 /* Read SAVEDATA_BLOCKS from a param.sfo file. Returns 0 if not found. */

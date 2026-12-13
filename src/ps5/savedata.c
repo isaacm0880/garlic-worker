@@ -9,6 +9,8 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/ioctl.h>
+#include <sys/mount.h>
+#include <stdatomic.h>
 #include <dlfcn.h>
 
 #include <ps5/kernel.h>
@@ -20,17 +22,115 @@
 #include "util.h"
 #include "log.h"
 #include "mount_paths.h"
+#include "native_mount_safety.h"
 
 /* ── Globals ───────────────────────────────────────────────────── */
 PprCreateFn g_pprCreate = NULL;
-static _Thread_local int g_mounted = 0;
-static _Thread_local int g_mount_handle = -1;
+static _Thread_local garlic_mount_owner_t g_mount_owner = {0, -1, -1, 0, 0};
+static _Atomic int g_native_halt;
+static int g_startup_lock_fd = -1;
+static _Atomic int g_slot_reserved[MAX_WORKERS];
+static _Thread_local int g_slot_reservation = -1;
+#define g_mounted (g_mount_owner.mounted)
+#define g_mount_handle (g_mount_owner.handle)
 static _Thread_local char g_local_copy[MAX_PATH_LEN] = {0};
 static _Thread_local char g_mount_point[64] = GARLIC_MOUNT_PARENT "/mnt1";
 static _Thread_local int g_worker_index = 0;
 static _Thread_local int g_mount_ready = 0;
 
 #define GARLIC_MOUNT_POINT (g_mount_point)
+
+int save_native_halted(void) { return atomic_load(&g_native_halt); }
+int save_native_image_may_be_mounted(void) {
+    return g_mount_owner.mounted || g_mount_owner.blocked;
+}
+
+int save_native_set_lock(int fd) {
+    if (!garlic_startup_lock_valid(fd, "/data/garlic/worker.lock")) {
+        atomic_store(&g_native_halt, 1);
+        return -1;
+    }
+    g_startup_lock_fd = fd;
+    return 0;
+}
+
+/* 0=free, 1=mounted, -1=unverifiable. Directory contents are irrelevant. */
+static int mount_slot_status(const char *path) {
+    struct statfs *mounts = NULL, destination, parent;
+    int count = getmntinfo(&mounts, MNT_NOWAIT);
+    if (count <= 0 || !mounts) return -1;
+    int exact = 0;
+    for (int i = 0; i < count; ++i) {
+        const char *one[] = { mounts[i].f_mntonname };
+        if (garlic_mount_destination_occupied(path, one, 1)) exact = 1;
+    }
+    if (statfs(path, &destination) < 0 || statfs(GARLIC_MOUNT_PARENT, &parent) < 0)
+        return -1;
+    return garlic_mount_table_status(path, exact, destination.f_mntonname,
+                                     parent.f_mntonname);
+}
+
+static int mount_slot_free(const char *path) { return mount_slot_status(path) == 0; }
+
+static int mount_slot_ready(void) {
+    if (!garlic_startup_lock_valid(g_startup_lock_fd, "/data/garlic/worker.lock"))
+        atomic_store(&g_native_halt, 1);
+    if (save_native_halted() || g_mount_owner.blocked || !g_mount_ready || g_mounted)
+        return 0;
+    if (!mount_slot_free(GARLIC_MOUNT_POINT)) {
+        garlic_log("[Garlic] Native mount slot occupied or mount table unavailable: %s\n",
+                   GARLIC_MOUNT_POINT);
+        atomic_store(&g_native_halt, 1);
+        return 0;
+    }
+    return 1;
+}
+
+static int record_native_mount(int handle) {
+    if (garlic_mount_claim(&g_mount_owner, g_worker_index, getpid(), handle) < 0) {
+        atomic_store(&g_native_halt, 1);
+        return -1;
+    }
+    if (mount_slot_status(GARLIC_MOUNT_POINT) != 1) {
+        atomic_store(&g_native_halt, 1);
+        garlic_log("[Garlic] Native mount result unverified worker=%d handle=%d\n",
+                   g_worker_index, handle);
+        return -1;
+    }
+    return 0;
+}
+
+int save_native_preflight(void) {
+    if (save_native_halted() ||
+        !garlic_startup_lock_valid(g_startup_lock_fd, "/data/garlic/worker.lock")) return -1;
+    if (mkdir(GARLIC_MOUNT_PARENT, 0777) < 0 && errno != EEXIST) return -1;
+    struct stat st;
+    if (lstat(GARLIC_MOUNT_PARENT, &st) < 0 || !S_ISDIR(st.st_mode)) return -1;
+    struct statfs *mounts = NULL;
+    int count = getmntinfo(&mounts, MNT_NOWAIT);
+    if (count <= 0 || !mounts) return -1;
+    for (int slot = 0; slot < 9; ++slot) {
+        char legacy[64];
+        if (garlic_stale_mount_path(legacy, sizeof(legacy), slot) < 0) return -1;
+        for (int i = 0; i < count; ++i) {
+            const char *one[] = { mounts[i].f_mntonname };
+            if (garlic_mount_destination_occupied(legacy, one, 1)) {
+                garlic_log("[Garlic] Legacy native mount occupied: %s\n", legacy);
+                return -1;
+            }
+        }
+    }
+    for (int index = 0; index < MAX_WORKERS; ++index) {
+        char path[64];
+        if (garlic_mount_path(path, sizeof(path), index) < 0 ||
+            (mkdir(path, 0777) < 0 && errno != EEXIST) ||
+            lstat(path, &st) < 0 || !S_ISDIR(st.st_mode) || !mount_slot_free(path)) {
+            garlic_log("[Garlic] Native mount slot unavailable: worker=%d\n", index);
+            return -1;
+        }
+    }
+    return 0;
+}
 
 static void clear_local_copy(void) {
     if (!g_local_copy[0]) return;
@@ -42,24 +142,43 @@ static void clear_local_copy(void) {
 }
 
 void save_set_mount_point(int worker_index) {
-    if (worker_index < 0 || worker_index >= MAX_WORKERS) return;
+    if (g_mounted) {
+        atomic_store(&g_native_halt, 1);
+        garlic_log("[Garlic] Refusing to reassign an active native mount\n");
+        return;
+    }
+    if (g_mount_owner.blocked || save_native_halted() ||
+        worker_index < 0 || worker_index >= MAX_WORKERS) return;
+    if (garlic_reserve_slot(g_slot_reserved, MAX_WORKERS, worker_index,
+                            &g_slot_reservation) < 0) {
+        atomic_store(&g_native_halt, 1);
+        garlic_log("[Garlic] Native mount slot already reserved: worker=%d\n", worker_index);
+        return;
+    }
     g_mount_ready = 0;
     g_worker_index = worker_index;
     mkdir(GARLIC_MOUNT_PARENT, 0777);
     struct stat parent_st;
     if (lstat(GARLIC_MOUNT_PARENT, &parent_st) < 0 ||
         !S_ISDIR(parent_st.st_mode)) {
+        atomic_store(&g_native_halt, 1);
         garlic_log("[Garlic] Unsafe mount parent %s\n", GARLIC_MOUNT_PARENT);
         return;
     }
     garlic_mount_path(g_mount_point, sizeof(g_mount_point), worker_index);
-    if (mkdir(g_mount_point, 0777) < 0 && errno != EEXIST)
+    if (mkdir(g_mount_point, 0777) < 0 && errno != EEXIST) {
+        atomic_store(&g_native_halt, 1);
         garlic_log("[Garlic] Cannot create mount directory %s (errno=%d)\n", g_mount_point, errno);
+        return;
+    }
     struct stat st;
-    if (lstat(g_mount_point, &st) == 0 && S_ISDIR(st.st_mode))
+    if (lstat(g_mount_point, &st) == 0 && S_ISDIR(st.st_mode) &&
+        mount_slot_free(g_mount_point))
         g_mount_ready = 1;
-    else
+    else {
+        atomic_store(&g_native_halt, 1);
         garlic_log("[Garlic] Unsafe mount directory %s\n", g_mount_point);
+    }
 }
 
 int save_worker_id(void) { return g_worker_index; }
@@ -82,18 +201,7 @@ void savedata_init(void) {
         garlic_log("[Garlic] Failed to dlopen libSceFsInternalForVsh.sprx\n");
     }
 
-    /* Release known mount names from previous runs. Never remove their contents. */
-    UmountOpt u0;
-    for (int slot = 0; slot < MAX_WORKERS + 9; slot++) {
-        char stale_mount[64];
-        garlic_stale_mount_path(stale_mount, sizeof(stale_mount), slot);
-        struct stat st;
-        if (lstat(stale_mount, &st) < 0 || !S_ISDIR(st.st_mode)) continue;
-        memset(&u0, 0, sizeof(u0));
-        sceFsInitUmountSaveDataOpt(&u0);
-        sceFsUmountSaveData(&u0, stale_mount, 0, 0);
-    }
-
+    /* Stale mounts are inspected at startup, never unmounted by this instance. */
     mkdir(GARLIC_MOUNT_PARENT, 0777);
     mkdir("/data/save_files", 0777);
 }
@@ -115,8 +223,8 @@ int detect_is_ps4(const char *image_path) {
  * Both decrypted via /dev/pfsmgr ioctl 0xc0845302.
  */
 int save_mount(const char *save_path) {
-    if (!g_mount_ready) return -1;
     if (g_mounted && save_unmount() < 0) return -1;
+    if (!mount_slot_ready()) return -1;
     clear_local_copy();
 
     kernel_set_ucred_authid(getpid(), 0x4800000000000010ULL);
@@ -279,6 +387,10 @@ int save_mount(const char *save_path) {
     sceFsInitMountSaveDataOpt(&mopt);
     mopt.budgetid = "system";
 
+    if (!mount_slot_ready()) {
+        free(pfsbuf);
+        return -1;
+    }
     garlic_log("[Garlic] Mounting %s -> %s\n", mount_src, GARLIC_MOUNT_POINT);
     ret = sceFsMountSaveData(&mopt, mount_src, GARLIC_MOUNT_POINT, pfsbuf->hash);
 
@@ -286,16 +398,24 @@ int save_mount(const char *save_path) {
        (save may be from a different console) */
     if (ret < 0) {
         garlic_log("[Garlic] Mount with decrypted key failed (0x%x), retrying with zeroed key\n", ret);
+        if (!mount_slot_ready()) {
+            free(pfsbuf);
+            return -1;
+        }
         uint8_t zkey[0x20] = {0};
             ret = sceFsMountSaveData(&mopt, mount_src, GARLIC_MOUNT_POINT, zkey);
         }
     free(pfsbuf);
 
-    if (ret >= 0) {
+    if (ret >= 0 && record_native_mount(ret) == 0) {
         garlic_log("[Garlic] Mounted %s (handle=%d)\n", mount_src, ret);
-        g_mounted = 1;
-        g_mount_handle = ret;
         return 0;
+    }
+    if (ret >= 0) {
+        atomic_store(&g_native_halt, 1);
+        garlic_log("[Garlic] Ambiguous native mount handle worker=%d handle=%d; halted\n",
+                   g_worker_index, ret);
+        return -1;
     }
     garlic_log("[Garlic] Mount failed (0x%x, errno=%d)\n", ret, errno);
     return ret;
@@ -304,20 +424,47 @@ int save_mount(const char *save_path) {
 /* ── Unmount ───────────────────────────────────────────────────── */
 int save_unmount(void) {
     if (!g_mounted) return 0;
+    if (!garlic_mount_can_unmount(&g_mount_owner, g_worker_index, getpid())) {
+        g_mount_owner.blocked = 1;
+        atomic_store(&g_native_halt, 1);
+        garlic_log("[Garlic] Refusing unowned native unmount worker=%d\n", g_worker_index);
+        return -1;
+    }
+    if (mount_slot_status(GARLIC_MOUNT_POINT) != 1) {
+        g_mount_owner.blocked = 1;
+        atomic_store(&g_native_halt, 1);
+        garlic_log("[Garlic] Refusing native unmount: mount table differs or unavailable worker=%d\n",
+                   g_worker_index);
+        return -1;
+    }
 
     UmountOpt uopt;
     memset(&uopt, 0, sizeof(uopt));
     sceFsInitUmountSaveDataOpt(&uopt);
+    garlic_log("[Garlic] Native unmount begin worker=%d handle=%d\n",
+               g_worker_index, g_mount_handle);
+    errno = 0;
     int ret = sceFsUmountSaveData(&uopt, GARLIC_MOUNT_POINT, g_mount_handle, 0);
+    int unmount_errno = errno;
+    garlic_log("[Garlic] Native unmount end worker=%d handle=%d ret=%d errno=%d\n",
+               g_worker_index, g_mount_handle, ret, unmount_errno);
     if (ret < 0) {
+        g_mount_owner.blocked = 1;
+        atomic_store(&g_native_halt, 1);
         garlic_log("[Garlic] Unmount failed (0x%x, errno=%d, handle=%d)\n",
                    ret, errno, g_mount_handle);
         return ret;
     }
+    if (!mount_slot_free(GARLIC_MOUNT_POINT)) {
+        g_mount_owner.blocked = 1;
+        atomic_store(&g_native_halt, 1);
+        garlic_log("[Garlic] Native unmount result unverified worker=%d handle=%d\n",
+                   g_worker_index, g_mount_handle);
+        return -1;
+    }
     sync();
 
-    g_mounted = 0;
-    g_mount_handle = -1;
+    garlic_mount_released(&g_mount_owner);
     clear_local_copy();
     g_mount_real_sfo_len = 0;
     return 0;
@@ -325,6 +472,7 @@ int save_unmount(void) {
 
 /* ── Create new PFS image ──────────────────────────────────────── */
 int save_create_pfs(const char *image_path, uint64_t size, int exact) {
+    if (save_native_halted()) return -1;
     kernel_set_ucred_authid(getpid(), 0x4800000000000010ULL);
 
     uint64_t img_size;
@@ -378,6 +526,7 @@ int save_create_pfs(const char *image_path, uint64_t size, int exact) {
 
 int save_create_pfs_chives(const char *image_path, const chives_geometry_t *expected,
                            int physical_sfo) {
+    if (save_native_halted()) return -1;
     if (!expected) return -1;
     kernel_set_ucred_authid(getpid(), 0x4800000000000010ULL);
     uint64_t image_size = expected->block_count * (uint64_t)expected->block_size_bytes;
@@ -406,7 +555,14 @@ int save_create_pfs_chives(const char *image_path, const chives_geometry_t *expe
     sceFsInitCreatePfsSaveDataOpt(&copt);
     copt.blockSize = (int)expected->block_size_bytes;
     copt.flags[1] = native_allocation ? 0 : 0x02;
+    garlic_log("[Garlic] Native PFS create begin worker=%d block_size=%u blocks=%llu physical_sfo=%d\n",
+               g_worker_index, expected->block_size_bytes,
+               (unsigned long long)expected->block_count, physical_sfo);
+    errno = 0;
     ret = chives_ppr_create(&copt, image_path, image_size, expected, physical_sfo);
+    int create_errno = errno;
+    garlic_log("[Garlic] Native PFS create end worker=%d ret=%d errno=%d\n",
+               g_worker_index, ret, create_errno);
     if (ret < 0) {
         unlink(image_path);
         return -3;
@@ -420,6 +576,7 @@ int save_create_pfs_chives(const char *image_path, const chives_geometry_t *expe
 
 /* ── Create new PS4-format PFS image with sealed-key companion .bin ── */
 int save_create_pfs_ps4(const char *image_path, uint64_t data_size) {
+    if (save_native_halted()) return -1;
     kernel_set_ucred_authid(getpid(), 0x4800000000000010ULL);
 
     /* Save path early — ioctl calls may corrupt the stack. */
@@ -515,12 +672,15 @@ int save_create_pfs_ps4(const char *image_path, uint64_t data_size) {
     snprintf(bin_path, sizeof(bin_path), "%s.bin", path_copy);
     fd = open(bin_path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
     if (fd < 0) {
-        garlic_log("[Garlic] PS4 create: cannot write %s (errno %d)\n", bin_path, errno);
+        garlic_log("[Garlic] PS4 create: cannot write companion (errno %d)\n", errno);
+        unlink(path_copy);
         return -7;
     }
     if (write(fd, sealed_key, 96) != 96) {
-        garlic_log("[Garlic] PS4 create: short write on .bin\n");
+        garlic_log("[Garlic] PS4 create: short write on .bin (errno=%d)\n", errno);
         close(fd);
+        unlink(bin_path);
+        unlink(path_copy);
         return -8;
     }
     close(fd);
@@ -534,8 +694,8 @@ int save_create_pfs_ps4(const char *image_path, uint64_t data_size) {
  * The sealed key lives in <image>.bin; decrypt it via pfsmgr then
  * mount with sceFsMountSaveData. */
 int save_mount_new_ps4(const char *image_path) {
-    if (!g_mount_ready) return -1;
-    if (g_mounted) save_unmount();
+    if (g_mounted && save_unmount() < 0) return -1;
+    if (!mount_slot_ready()) return -1;
 
     kernel_set_ucred_authid(getpid(), 0x4800000000000010ULL);
 
@@ -576,14 +736,19 @@ int save_mount_new_ps4(const char *image_path) {
     sceFsInitMountSaveDataOpt(&mopt);
     mopt.budgetid = "system";
 
+    if (!mount_slot_ready()) return -1;
     int ret = sceFsMountSaveData(&mopt, image_path, GARLIC_MOUNT_POINT, decrypted);
 
-    if (ret >= 0) {
+    if (ret >= 0 && record_native_mount(ret) == 0) {
         garlic_log("[Garlic] Mounted new PS4 PFS (handle=%d)\n", ret);
-        g_mounted = 1;
-        g_mount_handle = ret;
         g_local_copy[0] = 0;
         return 0;
+    }
+    if (ret >= 0) {
+        atomic_store(&g_native_halt, 1);
+        garlic_log("[Garlic] Ambiguous native PS4 mount handle worker=%d handle=%d; halted\n",
+                   g_worker_index, ret);
+        return -1;
     }
     garlic_log("[Garlic] Mount new PS4 PFS failed (0x%x)\n", ret);
     return ret;
@@ -591,8 +756,8 @@ int save_mount_new_ps4(const char *image_path) {
 
 /* ── Mount freshly created PFS with its recovered image key ────── */
 int save_mount_new(const char *image_path, const uint8_t *key) {
-    if (!g_mount_ready) return -1;
     if (g_mounted && save_unmount() < 0) return -1;
+    if (!mount_slot_ready()) return -1;
 
     kernel_set_ucred_authid(getpid(), 0x4800000000000010ULL);
     uint8_t caps[16];
@@ -639,14 +804,24 @@ int save_mount_new(const char *image_path, const uint8_t *key) {
     sceFsInitMountSaveDataOpt(&mopt);
     mopt.budgetid = "system";
 
+    if (!mount_slot_ready()) return -1;
+    garlic_log("[Garlic] Native PFS mount begin worker=%d\n", g_worker_index);
+    errno = 0;
     int ret = sceFsMountSaveData(&mopt, image_path, GARLIC_MOUNT_POINT, ckey);
+    int mount_errno = errno;
+    garlic_log("[Garlic] Native PFS mount end worker=%d handle=%d errno=%d\n",
+               g_worker_index, ret, mount_errno);
 
-    if (ret >= 0) {
+    if (ret >= 0 && record_native_mount(ret) == 0) {
         garlic_log("[Garlic] Mounted new PFS (handle=%d)\n", ret);
-        g_mounted = 1;
-        g_mount_handle = ret;
         g_local_copy[0] = 0;
         return 0;
+    }
+    if (ret >= 0) {
+        atomic_store(&g_native_halt, 1);
+        garlic_log("[Garlic] Ambiguous native PFS mount handle worker=%d handle=%d; halted\n",
+                   g_worker_index, ret);
+        return -1;
     }
     garlic_log("[Garlic] Mount new PFS failed (0x%x)\n", ret);
     return ret;
@@ -657,18 +832,7 @@ const char *save_get_mount_point(void) { return GARLIC_MOUNT_POINT; }
 
 /* ── Periodic cleanup ──────────────────────────────────────────── */
 void save_periodic_cleanup(void) {
-    if (!g_mount_ready) return;
-    /* Force unmount in case kernel state is stale */
-    if (g_mounted) save_unmount();
-
-    UmountOpt u0;
-    memset(&u0, 0, sizeof(u0));
-    sceFsInitUmountSaveDataOpt(&u0);
-    int forced = sceFsUmountSaveData(&u0, GARLIC_MOUNT_POINT, 0, 0);
-    if (forced >= 0 && g_mounted) {
-        g_mounted = 0;
-        g_mount_handle = -1;
-    }
+    if (g_mounted && save_unmount() < 0) return;
     if (!g_mounted) clear_local_copy();
     /* Staged files are removed by their owning job. A directory scan could
      * delete user files with matching names, or another worker's live save. */
@@ -752,13 +916,16 @@ static int ps5param_ioctl(const char *img, void *blob, int write) {
             ps5param_ioctl_request_t request = {img, blob, 0x8000, 0, &result};
             if (!write)
                 memset(blob, 0, 0x8000);
+            garlic_log("[Garlic] PS5PARAM ioctl begin worker=%d dev=%s cmd=%08x write=%d\n",
+                       g_worker_index, devices[device], command, write);
+            log_flush();
             errno = 0;
             int r = ioctl(fd, command, &request);
             int error = errno;
             g_ps5param_last_ioctl_result = result;
             g_ps5param_last_ioctl_errno = error;
-            garlic_log("[Garlic] PS5PARAM native dev=%s cmd=%08x ret=%d result=%d errno=%d\n",
-                       devices[device], command, r, result, error);
+            garlic_log("[Garlic] PS5PARAM ioctl end worker=%d dev=%s cmd=%08x ret=%d result=%d errno=%d\n",
+                       g_worker_index, devices[device], command, r, result, error);
             if (r >= 0) {
                 uint64_t magic = 0;
                 memcpy(&magic, blob, 8);

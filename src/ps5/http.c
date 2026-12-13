@@ -347,6 +347,28 @@ int http_download_to_file(const char *host, int port, const char *path,
     return status;
 }
 
+/* Never print response bodies: error messages may contain keys or job data. */
+static void log_upload_failure(const char *stage, int rc,
+                               const http_response_t *resp, int64_t file_size) {
+    char code[33] = {0};
+    if (rc == 0) json_get_string(resp->body, "code", code, sizeof(code));
+    const char *safe_code = "other";
+    static const char *known_codes[] = {
+        "internal_error", "storage_unavailable", "invalid_job",
+        "upload_failed", "rate_limited", "not_found", "unauthorized"
+    };
+    for (size_t i = 0; i < sizeof(known_codes) / sizeof(known_codes[0]); i++)
+        if (strcmp(code, known_codes[i]) == 0) safe_code = known_codes[i];
+    garlic_log("[Garlic] Upload %s failed (transport=%d status=%d response_bytes=%d code=%s size=%lld)\n",
+               stage, rc, resp->status, resp->body_len, safe_code,
+               (long long)file_size);
+}
+
+static int upload_failure_code(int rc, const http_response_t *resp) {
+    return rc == 0 && resp->status >= 500 && resp->status < 600
+           ? HTTP_UPLOAD_SERVER_ERROR : -1;
+}
+
 int http_upload_file_chunked(const char *host, int port,
                              const char *base_path, const char *src_path,
                              const char *worker_key) {
@@ -365,11 +387,11 @@ int http_upload_file_chunked(const char *host, int port,
     snprintf(init_path, sizeof(init_path), "%s/init", base_path);
 
     http_response_t resp;
-    if (http_post_json(host, port, init_path, init_body, worker_key, &resp) < 0 ||
-        resp.status != 200) {
+    int init_rc = http_post_json(host, port, init_path, init_body, worker_key, &resp);
+    if (init_rc < 0 || resp.status != 200) {
         close(fd);
-        garlic_log("[Garlic] Chunk init failed (status=%d)\n", resp.status);
-        return -1;
+        log_upload_failure("init", init_rc, &resp, file_size);
+        return upload_failure_code(init_rc, &resp);
     }
 
     char upload_id[128];
@@ -413,15 +435,21 @@ int http_upload_file_chunked(const char *host, int port,
 
         /* Retry up to 3 times */
         int success = 0;
+        int chunk_rc = -1;
         for (int attempt = 0; attempt < 3; attempt++) {
-            if (http_post_binary(host, port, chunk_path, chunk_buf, chunk_len,
-                                 worker_key, &resp) == 0 && resp.status == 200) {
+            chunk_rc = http_post_binary(host, port, chunk_path, chunk_buf, chunk_len,
+                                        worker_key, &resp);
+            if (chunk_rc == 0 && resp.status == 200) {
                 success = 1;
                 break;
             }
-            garlic_log("[Garlic] Chunk %d/%d attempt %d failed, retrying...\n",
-                   i + 1, total_chunks, attempt + 1);
-            sleep(1 << attempt);
+            log_upload_failure("chunk", chunk_rc, &resp, file_size);
+            if (chunk_rc == 0 && resp.status >= 500 && resp.status < 600) {
+                free(chunk_buf);
+                close(fd);
+                return HTTP_UPLOAD_SERVER_ERROR;
+            }
+            if (attempt < 2) sleep(1 << attempt);
         }
 
         if (!success) {
@@ -443,10 +471,11 @@ int http_upload_file_chunked(const char *host, int port,
     char complete_body[256];
     snprintf(complete_body, sizeof(complete_body), "{\"upload_id\":\"%s\"}", upload_id);
 
-    if (http_post_json(host, port, complete_path, complete_body, worker_key, &resp) < 0 ||
-        resp.status != 200) {
-        garlic_log("[Garlic] Chunk complete failed (status=%d)\n", resp.status);
-        return -1;
+    int complete_rc = http_post_json(host, port, complete_path, complete_body,
+                                     worker_key, &resp);
+    if (complete_rc < 0 || resp.status != 200) {
+        log_upload_failure("complete", complete_rc, &resp, file_size);
+        return upload_failure_code(complete_rc, &resp);
     }
 
     garlic_log("[Garlic] Chunked upload complete (%lld bytes, %d chunks)\n",
