@@ -16,7 +16,18 @@ pollInterval=60
 connectionMode=tcp
 ```
 
-`connectionMode` defaults to `http`. In TCP mode, `tcpPort` defaults to `42069`. The work directory defaults to `/data/garlic/work` and the local kill switch port to `8088`.
+`connectionMode` defaults to `http`. These connection settings have built-in defaults:
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `serverHost` | `garlicsaves.com` | Server hostname or IP address. |
+| `serverPort` | `80` | HTTP server port. |
+| `workerKey` | Build-time key (fallback: `changeme`) | Worker authentication key. Keep it private. |
+| `pollInterval` | `60` | Polling and retry interval in seconds. |
+| `connectionMode` | `http` | `http` or `tcp`. |
+| `tcpPort` | `42069` | TCP server port. |
+| `workDir` | `/data/garlic/work` | Temporary job directory. |
+| `killPort` | `8088` | Local kill switch port. |
 
 ### Advanced Configuration
 
@@ -34,6 +45,21 @@ Use these settings only when tuning a specific console or server. Omitted settin
 For compatibility, an explicit `concurrentWorkers` also sets the HTTP count unless `httpConcurrentWorkers` appears later in the file. Native concurrency is independent of these settings and never increases because another limit was raised. The effective encryption pipeline cap is the lower of `encryptConcurrentWorkers` and `encryptAdmissionWorkers`; the native gate further caps native sections. Invalid numeric text retains the previous/default value; out-of-range numbers are clamped and logged.
 
 Admission is acquired before the encryption work directory and input download, and released after cleanup. Decrypt, resign, reregion, keyset and PPR derive jobs remain outside the admission gate. Queued TCP encryption jobs use the existing `log` frame about every 30 seconds while waiting, outside binary transfers. See [PS5 encryption safety](PS5_ENCRYPTION_SAFETY.md) for hardware results and remaining risks.
+
+For eight TCP connections with four save workers:
+
+```ini
+connectionMode=tcp
+concurrentWorkers=8
+saveWorkers=4
+```
+
+For eight HTTP polling workers:
+
+```ini
+connectionMode=http
+httpConcurrentWorkers=8
+```
 
 Single-save PS5 encryption extracts an enclosing save folder directly into the job input directory, avoiding directory renames during processing.
 
