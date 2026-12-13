@@ -8,7 +8,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 
-static int sfo_account_from_hex(const char *hex, uint8_t bytes[8]) {
+static inline int sfo_account_from_hex(const char *hex, uint8_t bytes[8]) {
     if (hex[0] == '0' && (hex[1] == 'x' || hex[1] == 'X')) hex += 2;
     if (strlen(hex) != 16) return -1;
     uint64_t value = 0;

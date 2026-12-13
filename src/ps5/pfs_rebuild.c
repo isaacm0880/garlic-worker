@@ -88,9 +88,8 @@ static int legacy_protected_region_empty(const char *image) {
         }
         for (ssize_t i = 0; i < n; i++)
             if (bytes[i]) {
-                garlic_log("[GarlicMgr] Physical-SFO record: nonzero protected byte at %#llx: %02x %02x %02x %02x %02x %02x %02x %02x\n",
-                           (unsigned long long)(offset + i), bytes[i], bytes[i + 1], bytes[i + 2],
-                           bytes[i + 3], bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]);
+                garlic_log("[GarlicMgr] Physical-SFO record: nonzero protected byte at %#llx\n",
+                           (unsigned long long)(offset + i));
                 ok = 0;
                 break;
             }
@@ -231,11 +230,14 @@ int chives_ppr_convert_cow(const char *path, const chives_geometry_t *expected) 
     if (fd < 0)
         return -errno;
     errno = 0;
+    garlic_log("[GarlicMgr] Native CoW ioctl begin worker=%d blocks=%u system_blocks=%u\n",
+               save_worker_id(), data_blocks, system_blocks);
+    log_flush();
     int ret = ioctl(fd, CMP_PFS_COW_CONVERT_IOCTL, &arg);
     int saved_errno = errno;
     close(fd);
-    garlic_log("[GarlicMgr] Native CoW conversion after population: ret=%d errno=%d\n",
-               ret, saved_errno);
+    garlic_log("[GarlicMgr] Native CoW ioctl end worker=%d ret=%d errno=%d\n",
+               save_worker_id(), ret, saved_errno);
     if (ret != 0)
         return saved_errno ? -saved_errno : -EIO;
     return chives_verify_created(path, expected) < 0 ? -EIO : 0;

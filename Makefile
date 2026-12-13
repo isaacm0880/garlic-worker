@@ -1,5 +1,6 @@
 PS4_PAYLOAD_SDK ?= $(HOME)/code/ps4/ps4-payload-dev-sdk
 PS5_PAYLOAD_SDK ?= /opt/ps5-payload-sdk
+PS5_OUTPUT ?= garlic-worker-ps5.elf
 
 WORKER_KEY := $(shell python3 -c "import secrets; print(secrets.token_hex(32))")
 WORKER_VERSION ?= v1.7.9
@@ -13,7 +14,7 @@ PS5_CFLAGS  := -O2 -Wall -D_BSD_SOURCE -std=gnu11 -Isrc -Isrc/ps5 \
                -I$(PS5_PAYLOAD_SDK)/target/include -DWORKER_KEY=\"$(WORKER_KEY)\" -DWORKER_VERSION=\"$(WORKER_VERSION)\"
 PS5_LDFLAGS := -L$(PS5_PAYLOAD_SDK)/target/lib
 PS5_LIBS    := -lkernel_sys -lkernel -lSceSystemService -lSceUserService -lSceFsInternalForVsh -lSceNet
-PS5_SRCS    := src/ps5/main.c src/ps5/http.c src/ps5/worker.c src/ps5/savedata.c \
+PS5_SRCS    := src/ps5/main.c src/ps5/flatten.c src/ps5/http.c src/ps5/worker.c src/ps5/savedata.c \
                src/ps5/chives.c src/ps5/chives_io.c src/ps5/metadata_layout.c src/ps5/pfs_rebuild.c
 
 # PS4
@@ -27,21 +28,25 @@ PS4_SRCS    := src/ps4/main.c src/ps4/http.c src/ps4/worker.c src/ps4/savedata.c
 # Default: build both
 all: ps5 ps4
 
-ps5: garlic-worker-ps5.elf
+ps5: $(PS5_OUTPUT)
 ps4: garlic-worker-ps4.elf
 
-garlic-worker-ps5.elf: $(PS5_SRCS) $(SHARED_SRCS)
-	@echo "Worker Key: $(WORKER_KEY)"
-	$(PS5_CC) $(PS5_CFLAGS) $(PS5_LDFLAGS) -o $@ $^ $(PS5_LIBS)
+$(PS5_OUTPUT): $(PS5_SRCS) $(SHARED_SRCS)
+	@$(PS5_CC) $(PS5_CFLAGS) $(PS5_LDFLAGS) -o $@ $^ $(PS5_LIBS)
 
 garlic-worker-ps4.elf: $(PS4_SRCS) $(SHARED_SRCS)
-	@echo "Worker Key: $(WORKER_KEY)"
-	$(PS4_CC) $(PS4_CFLAGS) $(PS4_LDFLAGS) -o $@ $^ $(PS4_LIBS)
+	@$(PS4_CC) $(PS4_CFLAGS) $(PS4_LDFLAGS) -o $@ $^ $(PS4_LIBS)
 
 clean:
 	rm -f garlic-worker-ps5.elf garlic-worker-ps4.elf
 
 test:
+	sh tests/run_encryption_gate_test.sh
 	sh tests/run_config_mount_test.sh
+	sh tests/run_native_mount_safety_test.sh
+	sh tests/run_upload_http_test.sh
+	sh tests/run_flatten_test.sh
+	sh tests/run_zip_extract_test.sh
+	sh tests/run_log_preinit_fd0.sh
 
 .PHONY: all ps5 ps4 clean test
